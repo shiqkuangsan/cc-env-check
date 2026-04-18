@@ -4,14 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-`cc-env-check` is a zero-dependency Python CLI tool that diagnoses network environment issues (LAN IP, IPv6, DNS, public IP geolocation, proxy vars, IP reputation, timezone) for Claude CLI users.
+`cc-env-check` is a zero-dependency Python CLI tool that diagnoses network environment issues for Claude CLI users. Beyond basic signals (LAN IP, IPv6, DNS, public IP geolocation, proxy vars, IP reputation, timezone), it probes Anthropic endpoints directly, detects DNS pollution via DoH, checks system-level proxies, compares IPv4/IPv6 egress, verifies proxy effectiveness, and emits prioritized fix suggestions.
 
 ## Running
 
 ```bash
-python3 ip_check.py              # table output (default)
-python3 ip_check.py --json       # JSON output
-python3 ip_check.py --verbose    # show provider/collector failures
+python3 ip_check.py                          # table output (default)
+python3 ip_check.py --json                   # JSON output
+python3 ip_check.py --verbose                # show provider/collector failures
+python3 ip_check.py --check anthropic        # single check (see CHECK_ITEMS in cli.py)
+python3 ip_check.py --target foo.com,bar.com # append hosts to Anthropic endpoint probe
+python3 ip_check.py --timeout 10             # per-request HTTP timeout
+python3 ip_check.py --yes                    # skip first-run consent prompt
 ```
 
 ## Testing
@@ -22,15 +26,34 @@ python3 -m unittest discover -s tests -v
 
 No third-party test framework — standard `unittest` only. Tests live in `tests/` (not `cc_env_check/`).
 
+## Architecture
+
+- `cc_env_check/cli.py` — entry, orchestrator; parallelizes collectors/providers via `concurrent.futures`
+- `cc_env_check/collectors.py` — local signals (LAN, IPv6, DNS, proxy env, system proxy, DNS pollution, Anthropic endpoint probes, CLI timezone)
+- `cc_env_check/providers.py` — HTTP JSON fetchers (`URLJSONClient` supports `force_family` / `no_proxy`); dual-stack + proxy-effective fetchers
+- `cc_env_check/doh.py` — DoH client (Cloudflare 1.1.1.1 + Google 8.8.8.8 JSON API)
+- `cc_env_check/analyzer.py` — cross-signal rule engine → `Finding` list + `summary`
+- `cc_env_check/renderers.py` — table + JSON output; decorates rows with interpretation tags
+- `cc_env_check/models.py` — `CheckResult` / `Finding` / `DiagnosticReport` dataclasses
+
 ## Requirements
 
 - Python 3.9+ (uses `zoneinfo`, stdlib only — no pip dependencies)
 
 ## Non-obvious behaviors
 
-- **Exit codes**: 0 = public network check succeeded; 1 = both providers failed
+- **Exit codes**: 0 = ok; 1 = Anthropic endpoint check failed OR public network check failed
 - **NO_COLOR**: renderer respects `NO_COLOR` env var and auto-disables color in non-TTY
 - **TZ**: if `TZ` env var is set, timezone detection uses it directly
-- **DNS detection**: platform-specific — `scutil --dns` on macOS, `resolvectl` on Linux, PowerShell on Windows
+- **DNS detection**: platform-specific — `scutil --dns` on macOS, `resolvectl`/`/etc/resolv.conf` on Linux, PowerShell on Windows
+- **System proxy detection**: `scutil --proxy` (macOS), PowerShell registry read (Windows), warning stub (Linux)
+- **DNS pollution**: compares `socket.getaddrinfo("api.anthropic.com")` against DoH resolution; disjoint sets → pollution flagged
+- **Anthropic endpoint probe**: raw socket + TLS handshake + HTTP HEAD; reports TCP/TLS/HTTP timings per host
+- **Dual-stack comparison**: patches `socket.getaddrinfo` temporarily to force `AF_INET` or `AF_INET6` (thread-unsafe; relies on sequential two-call pattern in `fetch_dual_stack`)
+- **Proxy effectiveness**: compares `HTTPS_PROXY`-routed egress IP vs explicit no-proxy egress IP; same IP → warning (env proxy may be bypassed by system tun/fake-ip, which is often harmless)
 - **HTTPS-only**: `URLJSONClient` rejects non-HTTPS URLs at the client level
-- **UI language**: table labels and error messages are in Chinese (intentional, China-focused tool)
+- **Concurrency**: `build_report` uses `ThreadPoolExecutor(max_workers=6)` to parallelize local + public + Anthropic + dual-stack; reputation/proxy-effective run after public IP is known
+- **Consent**: first run prints a one-time notice to stderr listing third-party services hit; marker written to `~/.config/cc-env-check/consent` (respects `XDG_CONFIG_HOME`); bypass with `--yes`
+- **Progress**: stderr-only (stdout stays pristine for JSON mode); single-line overwrite on TTY
+- **UI language**: table labels, findings, and error messages are in Chinese (intentional, China-focused tool)
+- **Backward-compatible JSON**: new fields (`anthropic` / `dns_pollution` / `system_proxy` / `dual_stack` / `proxy_effective` / `findings` / `summary`) are additive; existing key semantics unchanged

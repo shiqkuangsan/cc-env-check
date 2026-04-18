@@ -24,6 +24,22 @@ class CheckResult:
 
 
 @dataclass
+class Finding:
+    severity: str
+    title: str
+    advice: str
+    related: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "title": self.title,
+            "advice": self.advice,
+            "related": self.related,
+        }
+
+
+@dataclass
 class DiagnosticReport:
     local: dict[str, CheckResult]
     public_network: CheckResult
@@ -32,3 +48,10 @@ class DiagnosticReport:
     warnings: list[str] = field(default_factory=list)
     cli_timezone: CheckResult | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    system_proxy: CheckResult | None = None
+    dns_pollution: CheckResult | None = None
+    anthropic: CheckResult | None = None
+    dual_stack: CheckResult | None = None
+    proxy_effective: CheckResult | None = None
+    findings: list[Finding] = field(default_factory=list)
+    summary: str = ""

@@ -5,9 +5,14 @@ import ipaddress
 import os
 import platform
 import socket
+import ssl
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from typing import Callable
 
+from . import doh
 from .const import KNOWN_DNS
 from .models import CheckResult
 
@@ -291,6 +296,265 @@ def timezone_offset_from_name(name: str | None) -> dt.timedelta | None:
     except Exception:  # noqa: BLE001
         return None
     return offset
+
+
+def collect_system_proxy(platform_name: str | None = None, runner=None) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+
+    if platform_name == "Darwin":
+        try:
+            code, stdout, stderr = _run_command(runner, ["scutil", "--proxy"], timeout=3)
+        except Exception as exc:
+            return CheckResult(status="warning", source="scutil", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="scutil",
+                error=stderr.strip() or "scutil --proxy failed",
+            )
+        proxies: dict[str, str] = {}
+        enabled = False
+        lines = stdout.splitlines()
+        section_enabled = {}
+        section_host: dict[str, str] = {}
+        section_port: dict[str, str] = {}
+        for raw in lines:
+            line = raw.strip()
+            if ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            key = key.strip()
+            value = value.strip()
+            for scheme in ("HTTP", "HTTPS", "SOCKS"):
+                if key == f"{scheme}Enable":
+                    section_enabled[scheme] = value == "1"
+                elif key == f"{scheme}Proxy":
+                    section_host[scheme] = value
+                elif key == f"{scheme}Port":
+                    section_port[scheme] = value
+        for scheme, on in section_enabled.items():
+            if on and section_host.get(scheme):
+                enabled = True
+                host = section_host[scheme]
+                port = section_port.get(scheme, "")
+                proxies[scheme] = f"{host}:{port}" if port else host
+        return CheckResult(
+            status="ok",
+            source="scutil",
+            value={"enabled": enabled, "proxies": proxies},
+        )
+
+    if platform_name == "Windows":
+        try:
+            code, stdout, stderr = _run_command(
+                runner,
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "$s=Get-ItemProperty -Path "
+                    "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';"
+                    "Write-Output ($s.ProxyEnable); Write-Output ($s.ProxyServer)",
+                ],
+                timeout=5,
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="powershell", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                error=stderr.strip() or "powershell proxy lookup failed",
+            )
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        enable_flag = lines[0] if lines else "0"
+        server = lines[1] if len(lines) > 1 else ""
+        enabled = enable_flag == "1" and bool(server)
+        proxies: dict[str, str] = {}
+        if enabled:
+            proxies["HTTP"] = server
+        return CheckResult(
+            status="ok",
+            source="powershell",
+            value={"enabled": enabled, "proxies": proxies},
+        )
+
+    return CheckResult(
+        status="warning",
+        source=platform_name,
+        value={"enabled": False, "proxies": {}},
+        error="system proxy detection not implemented for this platform",
+    )
+
+
+def collect_dns_pollution(
+    hostname: str = "api.anthropic.com",
+    timeout: int = 5,
+    doh_resolver=None,
+) -> CheckResult:
+    doh_resolver = doh_resolver or doh.resolve
+    local_error: str | None = None
+    local_records: list[str] = []
+    try:
+        infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+        seen: set[str] = set()
+        for family, _, _, _, sockaddr in infos:
+            if family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            ip = sockaddr[0]
+            if ip and ip not in seen:
+                seen.add(ip)
+                local_records.append(ip)
+    except Exception as exc:
+        local_error = str(exc)
+
+    remote_records: list[str] = []
+    remote_error: str | None = None
+    try:
+        a_records = doh_resolver(hostname, "A", timeout=timeout)
+        remote_records.extend(a_records)
+    except Exception as exc:
+        remote_error = str(exc)
+
+    try:
+        aaaa_records = doh_resolver(hostname, "AAAA", timeout=timeout)
+        remote_records.extend(aaaa_records)
+    except Exception:
+        pass
+
+    value = {
+        "hostname": hostname,
+        "local": local_records,
+        "remote": remote_records,
+    }
+
+    if local_error and remote_error:
+        return CheckResult(
+            status="warning",
+            source="dns-pollution",
+            value=value,
+            error=f"local: {local_error}; remote: {remote_error}",
+        )
+    if local_error:
+        return CheckResult(
+            status="warning",
+            source="dns-pollution",
+            value=value,
+            error=f"local resolve failed: {local_error}",
+        )
+    if remote_error or not remote_records:
+        return CheckResult(
+            status="warning",
+            source="dns-pollution",
+            value=value,
+            error=remote_error or "remote DoH returned no records",
+        )
+
+    local_set = {ip for ip in local_records}
+    remote_set = {ip for ip in remote_records}
+    if local_set & remote_set:
+        return CheckResult(status="ok", source="dns-pollution", value=value)
+
+    return CheckResult(
+        status="error",
+        source="dns-pollution",
+        value=value,
+        error="local DNS result disjoint from trusted DoH result",
+    )
+
+
+def _probe_endpoint(host: str, port: int, timeout: int) -> dict:
+    start = time.monotonic()
+    result: dict = {"host": host, "port": port}
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        result["reachable"] = False
+        result["error"] = f"resolve failed: {exc}"
+        return result
+
+    last_exc: Exception | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            tcp_ms = int((time.monotonic() - start) * 1000)
+            context = ssl.create_default_context()
+            with context.wrap_socket(sock, server_hostname=host) as tls_sock:
+                tls_ms = int((time.monotonic() - start) * 1000)
+                try:
+                    request = (
+                        f"HEAD / HTTP/1.1\r\nHost: {host}\r\n"
+                        f"User-Agent: cc-env-check/probe\r\nConnection: close\r\n\r\n"
+                    )
+                    tls_sock.sendall(request.encode("ascii"))
+                    data = tls_sock.recv(256)
+                    status_line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                    parts = status_line.split(" ", 2)
+                    http_status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+                except Exception as exc:
+                    http_status = None
+                    result["http_error"] = str(exc)
+            result.update(
+                {
+                    "reachable": True,
+                    "tcp_ms": tcp_ms,
+                    "tls_ms": tls_ms,
+                    "http_status": http_status,
+                }
+            )
+            return result
+        except Exception as exc:
+            last_exc = exc
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    result["reachable"] = False
+    result["error"] = str(last_exc) if last_exc else "no usable address"
+    return result
+
+
+def collect_anthropic_endpoints(
+    hosts: tuple[str, ...] = (
+        "api.anthropic.com",
+        "claude.ai",
+        "console.anthropic.com",
+    ),
+    timeout: int = 6,
+    probe: Callable[[str, int, int], dict] | None = None,
+) -> CheckResult:
+    probe = probe or _probe_endpoint
+    endpoints: list[dict] = []
+    reachable_count = 0
+    for host in hosts:
+        data = probe(host, 443, timeout)
+        endpoints.append(data)
+        if data.get("reachable"):
+            reachable_count += 1
+
+    total = len(hosts)
+    value = {"endpoints": endpoints, "reachable": reachable_count, "total": total}
+    if reachable_count == total:
+        return CheckResult(status="ok", source="tcp-tls", value=value)
+    if reachable_count == 0:
+        return CheckResult(
+            status="error",
+            source="tcp-tls",
+            value=value,
+            error=f"0/{total} Anthropic endpoints reachable",
+        )
+    return CheckResult(
+        status="warning",
+        source="tcp-tls",
+        value=value,
+        error=f"{reachable_count}/{total} Anthropic endpoints reachable",
+    )
 
 
 def compare_timezones(
