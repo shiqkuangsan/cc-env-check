@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cc-env-check"
+version = "0.1.0"
+description = "Network environment diagnostics for Claude CLI workflows."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+cc-env-check = "checker.cli:main"
+
+[tool.setuptools]
+packages = ["checker"]

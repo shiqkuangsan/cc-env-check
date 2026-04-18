@@ -36,19 +36,26 @@
 ## 快速开始
 
 ```bash
-python3 ip_check.py
+python3 -m checker
+```
+
+安装成本地命令：
+
+```bash
+python3 -m pip install -e .
+cc-env-check
 ```
 
 JSON 输出：
 
 ```bash
-python3 ip_check.py --json
+python3 -m checker --json
 ```
 
 调试输出：
 
 ```bash
-python3 ip_check.py --verbose
+python3 -m checker --verbose
 ```
 
 ## 输出说明

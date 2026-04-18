@@ -2,7 +2,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from cc_env_check.collectors import (
+from checker.collectors import (
     collect_anthropic_endpoints,
     collect_dns_pollution,
     collect_system_proxy,
@@ -62,7 +62,7 @@ class DNSPollutionTests(unittest.TestCase):
                 return ["160.79.104.10"]
             return []
 
-        with patch("cc_env_check.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("160.79.104.10", 443))]):
+        with patch("checker.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("160.79.104.10", 443))]):
             result = collect_dns_pollution("api.anthropic.com", doh_resolver=fake_resolver)
         self.assertEqual(result.status, "ok")
 
@@ -72,7 +72,7 @@ class DNSPollutionTests(unittest.TestCase):
                 return ["8.8.8.8"]
             return []
 
-        with patch("cc_env_check.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+        with patch("checker.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
             result = collect_dns_pollution("api.anthropic.com", doh_resolver=fake_resolver)
         self.assertEqual(result.status, "error")
 
@@ -80,7 +80,7 @@ class DNSPollutionTests(unittest.TestCase):
         def fake_resolver(name, record_type, timeout=5):
             raise RuntimeError("doh down")
 
-        with patch("cc_env_check.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("1.2.3.4", 443))]):
+        with patch("checker.collectors.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("1.2.3.4", 443))]):
             result = collect_dns_pollution("api.anthropic.com", doh_resolver=fake_resolver)
         self.assertEqual(result.status, "warning")
 

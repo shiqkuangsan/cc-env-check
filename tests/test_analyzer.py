@@ -1,7 +1,7 @@
 import unittest
 
-from cc_env_check.analyzer import analyze, compute_summary
-from cc_env_check.models import CheckResult, DiagnosticReport
+from checker.analyzer import analyze, compute_summary
+from checker.models import CheckResult, DiagnosticReport
 
 
 def _base(**overrides):

@@ -9,13 +9,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Running
 
 ```bash
-python3 ip_check.py                          # table output (default)
-python3 ip_check.py --json                   # JSON output
-python3 ip_check.py --verbose                # show provider/collector failures
-python3 ip_check.py --check anthropic        # single check (see CHECK_ITEMS in cli.py)
-python3 ip_check.py --target foo.com,bar.com # append hosts to Anthropic endpoint probe
-python3 ip_check.py --timeout 10             # per-request HTTP timeout
-python3 ip_check.py --yes                    # skip first-run consent prompt
+python3 -m checker                          # table output (default)
+python3 -m checker --json                   # JSON output
+python3 -m checker --verbose                # show provider/collector failures
+python3 -m checker --check anthropic        # single check (see CHECK_ITEMS in cli.py)
+python3 -m checker --target foo.com,bar.com # append hosts to Anthropic endpoint probe
+python3 -m checker --timeout 10             # per-request HTTP timeout
+python3 -m checker --yes                    # skip first-run consent prompt
+python3 -m pip install -e . && cc-env-check # installed console script
 ```
 
 ## Testing
@@ -24,17 +25,17 @@ python3 ip_check.py --yes                    # skip first-run consent prompt
 python3 -m unittest discover -s tests -v
 ```
 
-No third-party test framework — standard `unittest` only. Tests live in `tests/` (not `cc_env_check/`).
+No third-party test framework — standard `unittest` only. Tests live in `tests/` (not `checker/`).
 
 ## Architecture
 
-- `cc_env_check/cli.py` — entry, orchestrator; parallelizes collectors/providers via `concurrent.futures`
-- `cc_env_check/collectors.py` — local signals (LAN, IPv6, DNS, proxy env, system proxy, DNS pollution, Anthropic endpoint probes, CLI timezone)
-- `cc_env_check/providers.py` — HTTP JSON fetchers (`URLJSONClient` supports `force_family` / `no_proxy`); dual-stack + proxy-effective fetchers
-- `cc_env_check/doh.py` — DoH client (Cloudflare 1.1.1.1 + Google 8.8.8.8 JSON API)
-- `cc_env_check/analyzer.py` — cross-signal rule engine → `Finding` list + `summary`
-- `cc_env_check/renderers.py` — table + JSON output; decorates rows with interpretation tags
-- `cc_env_check/models.py` — `CheckResult` / `Finding` / `DiagnosticReport` dataclasses
+- `checker/cli.py` — entry, orchestrator; parallelizes collectors/providers via `concurrent.futures`
+- `checker/collectors.py` — local signals (LAN, IPv6, DNS, proxy env, system proxy, DNS pollution, Anthropic endpoint probes, CLI timezone)
+- `checker/providers.py` — HTTP JSON fetchers (`URLJSONClient` supports `force_family` / `no_proxy`); dual-stack + proxy-effective fetchers
+- `checker/doh.py` — DoH client (Cloudflare 1.1.1.1 + Google 8.8.8.8 JSON API)
+- `checker/analyzer.py` — cross-signal rule engine → `Finding` list + `summary`
+- `checker/renderers.py` — table + JSON output; decorates rows with interpretation tags
+- `checker/models.py` — `CheckResult` / `Finding` / `DiagnosticReport` dataclasses
 
 ## Requirements
 

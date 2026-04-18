@@ -1,7 +1,7 @@
 import datetime as dt
 import unittest
 
-from cc_env_check.collectors import collect_proxy_envs, compare_timezones
+from checker.collectors import collect_proxy_envs, compare_timezones
 
 
 class CollectorTests(unittest.TestCase):

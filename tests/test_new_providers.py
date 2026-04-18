@@ -2,7 +2,7 @@ import socket
 import unittest
 from unittest.mock import patch
 
-from cc_env_check.providers import (
+from checker.providers import (
     URLJSONClient,
     fetch_dual_stack,
     fetch_proxy_effective,

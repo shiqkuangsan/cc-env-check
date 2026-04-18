@@ -1,15 +1,19 @@
+import importlib
 import unittest
 from unittest.mock import patch
 
-import ip_check
-
-from cc_env_check.cli import build_report, calculate_exit_code, main
-from cc_env_check.models import CheckResult, DiagnosticReport
+from checker.cli import build_report, calculate_exit_code, main
+from checker.models import CheckResult, DiagnosticReport
 
 
 class CLITests(unittest.TestCase):
-    def test_ip_check_entrypoint_exposes_main(self):
-        self.assertTrue(callable(ip_check.main))
+    def test_package_root_exposes_main(self):
+        module = importlib.import_module("checker")
+        self.assertTrue(callable(module.main))
+
+    def test_package_main_exposes_main(self):
+        module = importlib.import_module("checker.__main__")
+        self.assertTrue(callable(module.main))
 
     def test_calculate_exit_code_returns_non_zero_when_critical_checks_fail(self):
         report = DiagnosticReport(
@@ -37,9 +41,9 @@ class CLITests(unittest.TestCase):
 
         self.assertEqual(calculate_exit_code(report), 0)
 
-    @patch("cc_env_check.cli.fetch_stopforumspam")
-    @patch("cc_env_check.cli.fetch_proxycheck_risk")
-    @patch("cc_env_check.cli.fetch_public_network_info")
+    @patch("checker.cli.fetch_stopforumspam")
+    @patch("checker.cli.fetch_proxycheck_risk")
+    @patch("checker.cli.fetch_public_network_info")
     def test_build_report_reputation_check_fetches_public_network_dependency(
         self,
         mock_public,
@@ -63,9 +67,9 @@ class CLITests(unittest.TestCase):
         mock_risk.assert_called_once_with("203.0.113.10", session=unittest.mock.ANY)
         mock_abuse.assert_called_once_with("203.0.113.10", session=unittest.mock.ANY)
 
-    @patch("cc_env_check.cli.compare_timezones")
-    @patch("cc_env_check.cli.collect_cli_timezone")
-    @patch("cc_env_check.cli.fetch_public_network_info")
+    @patch("checker.cli.compare_timezones")
+    @patch("checker.cli.collect_cli_timezone")
+    @patch("checker.cli.fetch_public_network_info")
     def test_build_report_timezone_check_fetches_public_network_dependency(
         self,
         mock_public,
@@ -91,8 +95,8 @@ class CLITests(unittest.TestCase):
         mock_public.assert_called_once()
         mock_compare.assert_called_once()
 
-    @patch("cc_env_check.cli.fetch_proxy_effective")
-    @patch("cc_env_check.cli.fetch_public_network_info")
+    @patch("checker.cli.fetch_proxy_effective")
+    @patch("checker.cli.fetch_public_network_info")
     def test_build_report_proxy_effective_check_fetches_dependencies(
         self,
         mock_public,
@@ -121,9 +125,9 @@ class CLITests(unittest.TestCase):
         mock_proxy_effective.assert_called_once_with("203.0.113.10")
 
     @patch("builtins.print")
-    @patch("cc_env_check.cli.render_table", return_value="table")
-    @patch("cc_env_check.cli.build_report")
-    @patch("cc_env_check.cli.ensure_consent")
+    @patch("checker.cli.render_table", return_value="table")
+    @patch("checker.cli.build_report")
+    @patch("checker.cli.ensure_consent")
     def test_main_skips_consent_for_local_only_check(
         self,
         mock_consent,
@@ -142,7 +146,7 @@ class CLITests(unittest.TestCase):
 
         mock_consent.assert_not_called()
 
-    @patch("cc_env_check.cli.fetch_public_network_info")
+    @patch("checker.cli.fetch_public_network_info")
     def test_build_report_local_only_progress_message_does_not_claim_remote_checks(self, mock_public):
         messages = []
         mock_public.side_effect = AssertionError("public lookup should not run")
@@ -180,17 +184,17 @@ class CLITests(unittest.TestCase):
         def fake_dual_stack():
             return CheckResult(status="warning", source="dual-stack", error="no ipv6")
 
-        with patch("cc_env_check.cli.concurrent.futures.ThreadPoolExecutor", FakeExecutor):
-            with patch("cc_env_check.cli.collect_lan_ip", return_value=CheckResult(status="ok", value="192.168.1.2", source="socket")):
-                with patch("cc_env_check.cli.collect_ipv6", return_value=CheckResult(status="warning", value="已禁用", source="socket")):
-                    with patch("cc_env_check.cli.collect_dns_servers", return_value=CheckResult(status="ok", value=["1.1.1.1"], source="scutil")):
-                        with patch("cc_env_check.cli.collect_proxy_envs", return_value=CheckResult(status="ok", value={}, source="env")):
-                            with patch("cc_env_check.cli.collect_cli_timezone", return_value=CheckResult(status="ok", source="env", value={"name": "Asia/Taipei", "is_iana": True, "offset_seconds": 28800})):
-                                with patch("cc_env_check.cli.collect_system_proxy", return_value=CheckResult(status="ok", value={"enabled": False, "proxies": {}}, source="scutil")):
-                                    with patch("cc_env_check.cli.collect_dns_pollution", return_value=CheckResult(status="ok", value={}, source="dns-pollution")):
-                                        with patch("cc_env_check.cli.collect_anthropic_endpoints", return_value=CheckResult(status="ok", value={"reachable": 3, "total": 3}, source="tcp-tls")):
-                                            with patch("cc_env_check.cli.fetch_public_network_info", return_value=CheckResult(status="warning", source="ipapi.co", error="skip")):
-                                                with patch("cc_env_check.cli.fetch_dual_stack", new=fake_dual_stack):
+        with patch("checker.cli.concurrent.futures.ThreadPoolExecutor", FakeExecutor):
+            with patch("checker.cli.collect_lan_ip", return_value=CheckResult(status="ok", value="192.168.1.2", source="socket")):
+                with patch("checker.cli.collect_ipv6", return_value=CheckResult(status="warning", value="已禁用", source="socket")):
+                    with patch("checker.cli.collect_dns_servers", return_value=CheckResult(status="ok", value=["1.1.1.1"], source="scutil")):
+                        with patch("checker.cli.collect_proxy_envs", return_value=CheckResult(status="ok", value={}, source="env")):
+                            with patch("checker.cli.collect_cli_timezone", return_value=CheckResult(status="ok", source="env", value={"name": "Asia/Taipei", "is_iana": True, "offset_seconds": 28800})):
+                                with patch("checker.cli.collect_system_proxy", return_value=CheckResult(status="ok", value={"enabled": False, "proxies": {}}, source="scutil")):
+                                    with patch("checker.cli.collect_dns_pollution", return_value=CheckResult(status="ok", value={}, source="dns-pollution")):
+                                        with patch("checker.cli.collect_anthropic_endpoints", return_value=CheckResult(status="ok", value={"reachable": 3, "total": 3}, source="tcp-tls")):
+                                            with patch("checker.cli.fetch_public_network_info", return_value=CheckResult(status="warning", source="ipapi.co", error="skip")):
+                                                with patch("checker.cli.fetch_dual_stack", new=fake_dual_stack):
                                                     build_report(check="all", progress=lambda _: None)
 
         self.assertNotIn("fake_dual_stack", submitted)
