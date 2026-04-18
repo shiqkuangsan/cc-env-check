@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from claude_check.cli import main
+from cc_env_check.cli import main
 
 
 if __name__ == "__main__":

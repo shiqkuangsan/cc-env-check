@@ -1,7 +1,7 @@
 import unittest
 
-from claude_check.models import CheckResult, DiagnosticReport
-from claude_check.renderers import build_json_payload, render_table
+from cc_env_check.models import CheckResult, DiagnosticReport
+from cc_env_check.renderers import build_json_payload, render_table
 
 
 class RendererTests(unittest.TestCase):

@@ -1,10 +1,14 @@
+import ip_check
 import unittest
 
-from claude_check.cli import calculate_exit_code
-from claude_check.models import CheckResult, DiagnosticReport
+from cc_env_check.cli import calculate_exit_code
+from cc_env_check.models import CheckResult, DiagnosticReport
 
 
 class CLITests(unittest.TestCase):
+    def test_ip_check_entrypoint_exposes_main(self):
+        self.assertTrue(callable(ip_check.main))
+
     def test_calculate_exit_code_returns_non_zero_when_critical_checks_fail(self):
         report = DiagnosticReport(
             local={},

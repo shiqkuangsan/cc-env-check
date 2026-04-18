@@ -1,6 +1,6 @@
 import unittest
 
-from claude_check.providers import fetch_public_network_info
+from cc_env_check.providers import fetch_public_network_info
 
 
 class FakeResponse:
