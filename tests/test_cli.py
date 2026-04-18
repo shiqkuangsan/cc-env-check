@@ -2,7 +2,7 @@ import importlib
 import unittest
 from unittest.mock import patch
 
-from checker.cli import build_report, calculate_exit_code, main
+from checker.cli import apply_contextual_interpretation, build_report, calculate_exit_code, main
 from checker.models import CheckResult, DiagnosticReport
 
 
@@ -198,3 +198,50 @@ class CLITests(unittest.TestCase):
                                                     build_report(check="all", progress=lambda _: None)
 
         self.assertNotIn("fake_dual_stack", submitted)
+
+    def test_apply_contextual_interpretation_downgrades_loopback_dns_mismatch(self):
+        report = DiagnosticReport(
+            local={
+                "dns_servers": CheckResult(status="ok", value=["127.0.0.1"], source="scutil"),
+            },
+            public_network=CheckResult(status="ok", value={"ip": "203.0.113.10"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            dns_pollution=CheckResult(
+                status="error",
+                source="dns-pollution",
+                value={"local": ["203.0.113.1"], "remote": ["160.79.104.10"]},
+                error="local DNS result disjoint from trusted DoH result",
+            ),
+        )
+
+        updated = apply_contextual_interpretation(report)
+
+        self.assertEqual(updated.dns_pollution.status, "warning")
+        self.assertEqual(updated.dns_pollution.details["reason"], "local_stub_mismatch")
+
+    def test_apply_contextual_interpretation_downgrades_proxy_effective_under_tun(self):
+        report = DiagnosticReport(
+            local={
+                "proxy_envs": CheckResult(status="ok", value={"HTTPS_PROXY": "http://127.0.0.1:7890"}, source="env"),
+            },
+            public_network=CheckResult(status="ok", value={"ip": "203.0.113.10"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            proxy_effective=CheckResult(
+                status="error",
+                source="direct",
+                value={"proxied_ip": "203.0.113.10", "direct_ip": "203.0.113.10"},
+                error="proxy env set but effective IP equals direct IP (203.0.113.10)",
+            ),
+            tun_mode=CheckResult(
+                status="ok",
+                source="ifconfig",
+                value={"detected": True, "interfaces": ["utun0"]},
+            ),
+        )
+
+        updated = apply_contextual_interpretation(report)
+
+        self.assertEqual(updated.proxy_effective.status, "warning")
+        self.assertEqual(updated.proxy_effective.details["reason"], "tun_intercept")

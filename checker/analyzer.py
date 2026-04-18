@@ -63,6 +63,14 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "在代理客户端启用 DoH/DoT 或 fake-ip 模式；或将系统 DNS 换成 1.1.1.1 / 8.8.8.8",
             ["dns_pollution"],
         )
+    elif pollution is not None and pollution.details.get("reason") == "local_stub_mismatch":
+        _append(
+            findings,
+            "warning",
+            "本地 DNS stub 与 DoH 结果不同",
+            "你在用 dnsmasq / fake-ip / TUN 时这可能是预期行为；重点确认上游 DNS 和 Clash DNS 配置是否符合预期",
+            ["dns_pollution", "dns_servers"],
+        )
 
     tz_result = report.timezone
     if tz_result and tz_result.status == "error":

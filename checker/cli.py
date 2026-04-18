@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import ipaddress
 import os
 import pathlib
 import platform
@@ -19,6 +20,7 @@ from .collectors import (
     collect_lan_ip,
     collect_proxy_envs,
     collect_system_proxy,
+    collect_tun_mode,
     compare_timezones,
     timezone_offset_from_name,
 )
@@ -156,6 +158,62 @@ def _progress_done(stream, enabled: bool) -> None:
     if enabled and stream.isatty():
         stream.write("\r\033[2K")
         stream.flush()
+
+
+def _is_loopback_ip(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def apply_contextual_interpretation(report: DiagnosticReport) -> DiagnosticReport:
+    dns_result = report.local.get("dns_servers") if report.local else None
+    dns_pollution = report.dns_pollution
+    if (
+        dns_result
+        and dns_result.status == "ok"
+        and isinstance(dns_result.value, list)
+        and dns_pollution
+        and dns_pollution.status == "error"
+        and any(_is_loopback_ip(server) for server in dns_result.value)
+    ):
+        details = dict(dns_pollution.details)
+        details["reason"] = "local_stub_mismatch"
+        report.dns_pollution = CheckResult(
+            status="warning",
+            source=dns_pollution.source,
+            value=dns_pollution.value,
+            error="local stub resolver differs from DoH result",
+            details=details,
+        )
+
+    proxy_effective = report.proxy_effective
+    tun_mode = report.tun_mode
+    if (
+        proxy_effective
+        and proxy_effective.status == "error"
+        and tun_mode
+        and tun_mode.status == "ok"
+        and isinstance(tun_mode.value, dict)
+        and tun_mode.value.get("detected")
+    ):
+        details = dict(proxy_effective.details)
+        details["reason"] = "tun_intercept"
+        interfaces = tun_mode.value.get("interfaces") or []
+        if interfaces:
+            details["interfaces"] = interfaces
+        report.proxy_effective = CheckResult(
+            status="warning",
+            source=proxy_effective.source,
+            value=proxy_effective.value,
+            error="direct probe was likely intercepted by TUN",
+            details=details,
+        )
+
+    return report
+
+
 def build_report(
     http_client=None,
     env=None,
@@ -194,6 +252,9 @@ def build_report(
         system_proxy_future = pool.submit(
             collect_system_proxy, platform_name=platform_name, runner=runner
         ) if "system-proxy" in selected_checks else None
+        tun_mode_future = pool.submit(
+            collect_tun_mode, platform_name=platform_name, runner=runner
+        ) if "proxy-effective" in selected_checks else None
 
         dns_pollution_future = pool.submit(
             collect_dns_pollution, "api.anthropic.com", timeout
@@ -236,6 +297,7 @@ def build_report(
 
         cli_timezone = _resolve(cli_tz_future)
         system_proxy = _resolve(system_proxy_future)
+        tun_mode = _resolve(tun_mode_future)
         dns_pollution = _resolve(dns_pollution_future)
         anthropic = _resolve(anthropic_future)
         public_network = _resolve(public_future)
@@ -346,12 +408,14 @@ def build_report(
             "selected_checks": sorted(selected_checks),
         },
         system_proxy=system_proxy,
+        tun_mode=tun_mode,
         dns_pollution=dns_pollution,
         anthropic=anthropic,
         dual_stack=dual_stack,
         proxy_effective=proxy_effective,
     )
 
+    report = apply_contextual_interpretation(report)
     findings, summary = analyzer.analyze(report)
     report.findings = findings
     report.summary = summary

@@ -22,6 +22,8 @@ def build_json_payload(report: DiagnosticReport) -> dict:
         payload["cli_timezone"] = report.cli_timezone.to_dict()
     if report.system_proxy is not None:
         payload["system_proxy"] = report.system_proxy.to_dict()
+    if report.tun_mode is not None:
+        payload["tun_mode"] = report.tun_mode.to_dict()
     if report.dns_pollution is not None:
         payload["dns_pollution"] = report.dns_pollution.to_dict()
     if report.anthropic is not None:
@@ -174,6 +176,11 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             rows.append(("DNS 污染检测", _paint("ok", "本地与 DoH 结果一致")))
         elif pol.status == "error":
             rows.append(("DNS 污染检测", _paint("error", f"不一致 {_tag('疑似被污染')}")))
+        elif pol.details.get("reason") == "local_stub_mismatch":
+            rows.append((
+                "DNS 污染检测",
+                _paint("warning", f"本地 stub 与 DoH 不同  {_tag('dnsmasq / fake-ip / TUN 可能导致')}"),
+            ))
         else:
             rows.append(("DNS 污染检测", _show_result(pol, fallback="无法判断")))
 
@@ -251,6 +258,19 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
         else:
             rows.append(("系统代理", _show_result(sp, fallback="未知")))
 
+    if report.tun_mode is not None:
+        tun = report.tun_mode
+        if tun.status == "ok":
+            tunv = tun.value or {}
+            if tunv.get("detected"):
+                interfaces = ", ".join(tunv.get("interfaces") or [])
+                detail = interfaces or "已检测到"
+                rows.append(("TUN 模式", _paint("warning", f"{detail}  {_tag('可能接管直连探测')}")))
+            else:
+                rows.append(("TUN 模式", _paint("ok", "未检测到")))
+        else:
+            rows.append(("TUN 模式", _show_result(tun, fallback="未知")))
+
     if report.proxy_effective is not None:
         pe = report.proxy_effective
         pev = pe.value if isinstance(pe.value, dict) else {}
@@ -265,10 +285,16 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
                 _paint("error", f"代理 = 直连 {pev.get('direct_ip','-')}  {_tag('env 代理可能被旁路')}"),
             ))
         else:
-            rows.append((
-                "代理生效验证",
-                _paint("warning", f"直连探测失败  {_tag('可能被系统代理 / tun 拦截')}"),
-            ))
+            if pe.details.get("reason") == "tun_intercept":
+                rows.append((
+                    "代理生效验证",
+                    _paint("warning", f"直连探测被 TUN 接管  {_tag('结果不具判定力')}"),
+                ))
+            else:
+                rows.append((
+                    "代理生效验证",
+                    _paint("warning", f"直连探测失败  {_tag('可能被系统代理 / tun 拦截')}"),
+                ))
 
     risk_result = report.reputation.get("risk")
     if risk_result:
@@ -425,6 +451,8 @@ def render_table(report: DiagnosticReport, verbose: bool = False) -> str:
             verbose_lines.append(f"- timezone [{report.timezone.source}]: {report.timezone.error}")
         if report.system_proxy and report.system_proxy.error:
             verbose_lines.append(f"- system_proxy [{report.system_proxy.source}]: {report.system_proxy.error}")
+        if report.tun_mode and report.tun_mode.error:
+            verbose_lines.append(f"- tun_mode [{report.tun_mode.source}]: {report.tun_mode.error}")
         if report.dns_pollution and report.dns_pollution.error:
             verbose_lines.append(f"- dns_pollution [{report.dns_pollution.source}]: {report.dns_pollution.error}")
         if report.anthropic and report.anthropic.error:

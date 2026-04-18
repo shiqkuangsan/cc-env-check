@@ -105,3 +105,54 @@ class RendererTests(unittest.TestCase):
 
         self.assertIn("公网 IP", rendered)
         self.assertNotIn("[未使用代理]", rendered)
+
+    def test_render_table_explains_local_stub_dns_and_tun_proxy_probe(self):
+        report = DiagnosticReport(
+            local={
+                "dns_servers": CheckResult(status="ok", value=["127.0.0.1"], source="scutil"),
+                "proxy_envs": CheckResult(status="ok", value={"HTTPS_PROXY": "http://127.0.0.1:7890"}, source="env"),
+            },
+            public_network=CheckResult(
+                status="ok",
+                value={
+                    "ip": "203.0.113.10",
+                    "country": "Taiwan",
+                    "region": "Taipei",
+                    "city": "Taipei",
+                    "isp": "Example ISP",
+                    "org": "Example Org",
+                    "timezone": "Asia/Taipei",
+                    "source": "ipapi.co",
+                },
+                source="ipapi.co",
+            ),
+            reputation={},
+            timezone=CheckResult(status="ok", value="match", source="comparison"),
+            warnings=[],
+            dns_pollution=CheckResult(
+                status="warning",
+                source="dns-pollution",
+                value={"local": ["203.0.113.1"], "remote": ["160.79.104.10"]},
+                error="local stub resolver differs from DoH",
+                details={"reason": "local_stub_mismatch"},
+            ),
+            tun_mode=CheckResult(
+                status="ok",
+                source="ifconfig",
+                value={"detected": True, "interfaces": ["utun0"]},
+            ),
+            proxy_effective=CheckResult(
+                status="warning",
+                source="direct",
+                value={"proxied_ip": "203.0.113.10", "direct_ip": "203.0.113.10"},
+                error="direct probe likely intercepted by TUN",
+                details={"reason": "tun_intercept"},
+            ),
+            metadata={"platform": "Darwin", "python": "3.9.6"},
+        )
+
+        rendered = render_table(report)
+
+        self.assertIn("dnsmasq / fake-ip / TUN", rendered)
+        self.assertIn("TUN 模式", rendered)
+        self.assertIn("结果不具判定力", rendered)

@@ -388,6 +388,36 @@ def collect_system_proxy(platform_name: str | None = None, runner=None) -> Check
     )
 
 
+def collect_tun_mode(platform_name: str | None = None, runner=None) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+
+    if platform_name == "Darwin":
+        try:
+            code, stdout, stderr = _run_command(runner, ["ifconfig", "-l"], timeout=3)
+        except Exception as exc:
+            return CheckResult(status="warning", source="ifconfig", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="ifconfig",
+                error=stderr.strip() or "ifconfig -l failed",
+            )
+        interfaces = sorted(name for name in stdout.split() if name.startswith("utun"))
+        return CheckResult(
+            status="ok",
+            source="ifconfig",
+            value={"detected": bool(interfaces), "interfaces": interfaces},
+        )
+
+    return CheckResult(
+        status="warning",
+        source=platform_name,
+        value={"detected": False, "interfaces": []},
+        error="tun detection not implemented for this platform",
+    )
+
+
 def collect_dns_pollution(
     hostname: str = "api.anthropic.com",
     timeout: int = 5,

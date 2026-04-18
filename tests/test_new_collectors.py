@@ -6,6 +6,7 @@ from checker.collectors import (
     collect_anthropic_endpoints,
     collect_dns_pollution,
     collect_system_proxy,
+    collect_tun_mode,
 )
 
 
@@ -113,3 +114,22 @@ class AnthropicEndpointTests(unittest.TestCase):
 
         result = collect_anthropic_endpoints(probe=fake_probe)
         self.assertEqual(result.status, "warning")
+
+
+class TunModeTests(unittest.TestCase):
+    def test_macos_utun_detected(self):
+        result = collect_tun_mode(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, "lo0 gif0 stf0 anpi0 en0 en1 utun0 utun1\n"),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertTrue(result.value["detected"])
+        self.assertEqual(result.value["interfaces"], ["utun0", "utun1"])
+
+    def test_macos_no_utun_detected(self):
+        result = collect_tun_mode(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, "lo0 en0 en1 awdl0\n"),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertFalse(result.value["detected"])

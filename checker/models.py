@@ -49,6 +49,7 @@ class DiagnosticReport:
     cli_timezone: CheckResult | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     system_proxy: CheckResult | None = None
+    tun_mode: CheckResult | None = None
     dns_pollution: CheckResult | None = None
     anthropic: CheckResult | None = None
     dual_stack: CheckResult | None = None
