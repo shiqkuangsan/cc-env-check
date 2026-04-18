@@ -135,7 +135,9 @@ def _ipv6_hint(ipv6_result: CheckResult, proxy_envs: dict) -> str:
     return _tag("防裸奔")
 
 
-def _public_ip_hint(public: CheckResult, proxy_envs: dict, system_proxy: CheckResult | None) -> str:
+def _public_ip_hint(proxy_checked: bool, proxy_envs: dict, system_proxy: CheckResult | None) -> str:
+    if not proxy_checked:
+        return ""
     if proxy_envs or (system_proxy and system_proxy.status == "ok" and system_proxy.value and system_proxy.value.get("enabled")):
         return _tag("已使用代理")
     return _tag("未使用代理")
@@ -178,10 +180,14 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
     rows.append(("", ""))
 
     proxy_envs_value = (report.local.get("proxy_envs") or CheckResult(status="ok", value={})).value or {}
+    proxy_checked = "proxy_envs" in report.local or report.system_proxy is not None
     public_result = report.public_network
     if public_result.status == "ok":
         value = public_result.value or {}
-        ip_line = value.get("ip", "-") + "  " + _public_ip_hint(public_result, proxy_envs_value, report.system_proxy)
+        proxy_hint = _public_ip_hint(proxy_checked, proxy_envs_value, report.system_proxy)
+        ip_line = value.get("ip", "-")
+        if proxy_hint:
+            ip_line += "  " + proxy_hint
         rows.append(("公网 IP", _paint(public_result.status, ip_line)))
         rows.append(
             (

@@ -77,3 +77,31 @@ class RendererTests(unittest.TestCase):
         self.assertIn("skipped because public network lookup failed", rendered)
         self.assertIn("HTTP_PROXY", rendered)
         self.assertIn("HTTPS_PROXY", rendered)
+
+    def test_render_table_public_only_does_not_claim_proxy_unused(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(
+                status="ok",
+                value={
+                    "ip": "203.0.113.10",
+                    "country": "United States",
+                    "region": "California",
+                    "city": "San Francisco",
+                    "isp": "Example ISP",
+                    "org": "Example Org",
+                    "timezone": "America/Los_Angeles",
+                    "source": "ipapi.co",
+                },
+                source="ipapi.co",
+            ),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            warnings=[],
+            metadata={"platform": "Darwin", "python": "3.9.6"},
+        )
+
+        rendered = render_table(report)
+
+        self.assertIn("公网 IP", rendered)
+        self.assertNotIn("[未使用代理]", rendered)

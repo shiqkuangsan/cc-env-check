@@ -6,7 +6,6 @@ import datetime as dt
 import os
 import pathlib
 import platform
-import socket
 import subprocess
 import sys
 
@@ -50,6 +49,74 @@ CHECK_ITEMS = {
     "proxy-effective",
 }
 
+CHECK_DEPENDENCIES = {
+    "reputation": {"public"},
+    "timezone": {"public"},
+    "proxy-effective": {"public", "proxy", "system-proxy"},
+}
+
+EXTERNAL_CHECK_ITEMS = {
+    "public",
+    "reputation",
+    "dns-pollution",
+    "anthropic",
+    "dual-stack",
+    "proxy-effective",
+}
+
+CHECK_LABELS = {
+    "lan": "局域网 IP",
+    "ipv6": "IPv6",
+    "dns": "DNS",
+    "proxy": "环境变量代理",
+    "system-proxy": "系统代理",
+    "public": "公网",
+    "reputation": "IP 风险",
+    "timezone": "时区",
+    "dns-pollution": "DNS 污染",
+    "anthropic": "Anthropic 端点",
+    "dual-stack": "双栈",
+    "proxy-effective": "代理生效",
+}
+
+
+def _expand_checks(check: str) -> set[str]:
+    if check == "all":
+        return set(CHECK_ITEMS)
+    selected = {check}
+    changed = True
+    while changed:
+        before = set(selected)
+        for item in tuple(before):
+            selected.update(CHECK_DEPENDENCIES.get(item, set()))
+        changed = selected != before
+    return selected
+
+
+def _needs_consent(selected_checks: set[str]) -> bool:
+    return bool(selected_checks & EXTERNAL_CHECK_ITEMS)
+
+
+def _progress_message(selected_checks: set[str]) -> str | None:
+    ordered = [
+        "lan",
+        "ipv6",
+        "dns",
+        "proxy",
+        "system-proxy",
+        "public",
+        "reputation",
+        "timezone",
+        "dns-pollution",
+        "anthropic",
+        "dual-stack",
+        "proxy-effective",
+    ]
+    labels = [CHECK_LABELS[item] for item in ordered if item in selected_checks]
+    if not labels:
+        return None
+    return "执行检查: " + " / ".join(labels)
+
 
 def _consent_path() -> pathlib.Path:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
@@ -89,12 +156,6 @@ def _progress_done(stream, enabled: bool) -> None:
     if enabled and stream.isatty():
         stream.write("\r\033[2K")
         stream.flush()
-
-
-def _wanted(check: str, item: str) -> bool:
-    return check == "all" or check == item
-
-
 def build_report(
     http_client=None,
     env=None,
@@ -110,32 +171,33 @@ def build_report(
     platform_name = platform_name or platform.system()
     http_client = http_client or URLJSONClient()
     progress = progress or (lambda msg: None)
+    selected_checks = _expand_checks(check)
 
     local: dict[str, CheckResult] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {}
-        if _wanted(check, "lan"):
+        if "lan" in selected_checks:
             futures["lan_ip"] = pool.submit(collect_lan_ip)
-        if _wanted(check, "ipv6"):
+        if "ipv6" in selected_checks:
             futures["ipv6"] = pool.submit(collect_ipv6)
-        if _wanted(check, "dns"):
+        if "dns" in selected_checks:
             futures["dns_servers"] = pool.submit(
                 collect_dns_servers, platform_name=platform_name, runner=runner
             )
-        if _wanted(check, "proxy"):
+        if "proxy" in selected_checks:
             futures["proxy_envs"] = pool.submit(collect_proxy_envs, env)
 
         cli_tz_future = pool.submit(
             collect_cli_timezone, env=env, platform_name=platform_name, runner=runner
-        ) if _wanted(check, "timezone") else None
+        ) if "timezone" in selected_checks else None
 
         system_proxy_future = pool.submit(
             collect_system_proxy, platform_name=platform_name, runner=runner
-        ) if _wanted(check, "system-proxy") else None
+        ) if "system-proxy" in selected_checks else None
 
         dns_pollution_future = pool.submit(
             collect_dns_pollution, "api.anthropic.com", timeout
-        ) if _wanted(check, "dns-pollution") else None
+        ) if "dns-pollution" in selected_checks else None
 
         anthropic_hosts = (
             "api.anthropic.com",
@@ -149,17 +211,15 @@ def build_report(
             anthropic_hosts = anthropic_hosts + extras
         anthropic_future = pool.submit(
             collect_anthropic_endpoints, hosts=anthropic_hosts, timeout=timeout
-        ) if _wanted(check, "anthropic") else None
+        ) if "anthropic" in selected_checks else None
 
         public_future = pool.submit(
             fetch_public_network_info, session=http_client
-        ) if _wanted(check, "public") else None
+        ) if "public" in selected_checks else None
 
-        dual_stack_future = pool.submit(
-            fetch_dual_stack
-        ) if _wanted(check, "dual-stack") else None
-
-        progress("并行采集本地 / 系统代理 / DNS 污染 / Anthropic / 公网 / 双栈...")
+        message = _progress_message(selected_checks - {"dual-stack", "reputation", "proxy-effective"})
+        if message:
+            progress(message)
         for name, fut in futures.items():
             try:
                 local[name] = fut.result(timeout=timeout + 2)
@@ -179,7 +239,14 @@ def build_report(
         dns_pollution = _resolve(dns_pollution_future)
         anthropic = _resolve(anthropic_future)
         public_network = _resolve(public_future)
-        dual_stack = _resolve(dual_stack_future)
+
+    dual_stack = None
+    if "dual-stack" in selected_checks:
+        progress("执行检查: 双栈")
+        try:
+            dual_stack = fetch_dual_stack()
+        except Exception as exc:
+            dual_stack = CheckResult(status="error", source="dual-stack", error=str(exc))
 
     reputation: dict[str, CheckResult] = {}
     warnings: list[str] = []
@@ -190,8 +257,8 @@ def build_report(
         if public_network.status == "ok":
             public_ip = public_network.value.get("ip", "")
             public_network.value["source"] = public_network.source
-            if _wanted(check, "reputation"):
-                progress("查询 IP 风险与滥用记录...")
+            if "reputation" in selected_checks:
+                progress("执行检查: IP 风险")
                 if public_ip:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as rep_pool:
                         risk_fut = rep_pool.submit(fetch_proxycheck_risk, public_ip, session=http_client)
@@ -211,7 +278,7 @@ def build_report(
                     )
                     warnings.append("public network payload did not include an IP address")
 
-            if cli_timezone and _wanted(check, "timezone"):
+            if cli_timezone and "timezone" in selected_checks:
                 cli_value = cli_timezone.value or {}
                 cli_offset = dt.timedelta(seconds=int(cli_value.get("offset_seconds", 0)))
                 timezone = compare_timezones(
@@ -229,11 +296,19 @@ def build_report(
                 and isinstance(system_proxy.value, dict)
                 and system_proxy.value.get("enabled")
             )
-            if _wanted(check, "proxy-effective") and (proxy_envs_value or system_proxy_enabled):
-                progress("验证代理是否实际生效...")
-                proxy_effective = fetch_proxy_effective(public_ip)
+            if "proxy-effective" in selected_checks:
+                if proxy_envs_value or system_proxy_enabled:
+                    progress("执行检查: 代理生效")
+                    proxy_effective = fetch_proxy_effective(public_ip)
+                else:
+                    proxy_effective = CheckResult(
+                        status="warning",
+                        source="direct",
+                        value={"proxied_ip": public_ip or "", "direct_ip": ""},
+                        error="no proxy configuration detected",
+                    )
         else:
-            if _wanted(check, "reputation"):
+            if "reputation" in selected_checks:
                 reputation["risk"] = CheckResult(
                     status="warning",
                     source="internal",
@@ -268,6 +343,7 @@ def build_report(
             "python": platform.python_version(),
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "check": check,
+            "selected_checks": sorted(selected_checks),
         },
         system_proxy=system_proxy,
         dns_pollution=dns_pollution,
@@ -314,7 +390,9 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    ensure_consent(assume_yes=args.yes)
+    selected_checks = _expand_checks(args.check)
+    if _needs_consent(selected_checks):
+        ensure_consent(assume_yes=args.yes)
 
     progress_enabled = not args.as_json
     stream = sys.stderr

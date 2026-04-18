@@ -49,11 +49,11 @@ No third-party test framework — standard `unittest` only. Tests live in `tests
 - **System proxy detection**: `scutil --proxy` (macOS), PowerShell registry read (Windows), warning stub (Linux)
 - **DNS pollution**: compares `socket.getaddrinfo("api.anthropic.com")` against DoH resolution; disjoint sets → pollution flagged
 - **Anthropic endpoint probe**: raw socket + TLS handshake + HTTP HEAD; reports TCP/TLS/HTTP timings per host
-- **Dual-stack comparison**: patches `socket.getaddrinfo` temporarily to force `AF_INET` or `AF_INET6` (thread-unsafe; relies on sequential two-call pattern in `fetch_dual_stack`)
+- **Dual-stack comparison**: still forces `AF_INET` / `AF_INET6` inside `URLJSONClient`, but `build_report` runs it after the threaded collection phase to avoid contaminating other network checks
 - **Proxy effectiveness**: compares `HTTPS_PROXY`-routed egress IP vs explicit no-proxy egress IP; same IP → warning (env proxy may be bypassed by system tun/fake-ip, which is often harmless)
 - **HTTPS-only**: `URLJSONClient` rejects non-HTTPS URLs at the client level
-- **Concurrency**: `build_report` uses `ThreadPoolExecutor(max_workers=6)` to parallelize local + public + Anthropic + dual-stack; reputation/proxy-effective run after public IP is known
-- **Consent**: first run prints a one-time notice to stderr listing third-party services hit; marker written to `~/.config/cc-env-check/consent` (respects `XDG_CONFIG_HOME`); bypass with `--yes`
+- **Concurrency**: local/public/Anthropic/system checks run in the threaded phase; `dual-stack` is intentionally serialized afterward
+- **Consent**: first-run notice is shown only when the selected check set actually hits third-party services; marker written to `~/.config/cc-env-check/consent` (respects `XDG_CONFIG_HOME`); bypass with `--yes`
 - **Progress**: stderr-only (stdout stays pristine for JSON mode); single-line overwrite on TTY
 - **UI language**: table labels, findings, and error messages are in Chinese (intentional, China-focused tool)
 - **Backward-compatible JSON**: new fields (`anthropic` / `dns_pollution` / `system_proxy` / `dual_stack` / `proxy_effective` / `findings` / `summary`) are additive; existing key semantics unchanged
