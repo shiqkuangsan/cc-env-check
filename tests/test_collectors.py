@@ -1,10 +1,13 @@
 import datetime as dt
 import unittest
 
-from checker.collectors import collect_proxy_envs, compare_timezones
+from checker.collectors import collect_proxy_envs, compare_timezones, describe_dns_server
 
 
 class CollectorTests(unittest.TestCase):
+    def test_describe_dns_server_marks_localhost_stub(self):
+        self.assertEqual(describe_dns_server("127.0.0.1"), "127.0.0.1  localhost / 本地 stub")
+
     def test_collect_proxy_envs_deduplicates_case_variants(self):
         result = collect_proxy_envs(
             {

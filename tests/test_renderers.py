@@ -177,6 +177,25 @@ class RendererTests(unittest.TestCase):
         self.assertIn("已跳过", rendered)
         self.assertIn("代理环境", rendered)
 
+    def test_render_table_summarizes_many_utun_interfaces(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="warning", source="skipped"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            tun_mode=CheckResult(
+                status="ok",
+                source="ifconfig",
+                value={"detected": True, "interfaces": [f"utun{i}" for i in range(9)]},
+            ),
+            metadata={"platform": "Darwin", "python": "3.9.6"},
+        )
+
+        rendered = render_table(report)
+
+        self.assertIn("9 个 utun 接口", rendered)
+        self.assertNotIn("utun0, utun1, utun2, utun3", rendered)
+
     def test_build_json_payload_includes_purity_v2_fields(self):
         report = DiagnosticReport(
             local={},

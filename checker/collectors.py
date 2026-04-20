@@ -23,6 +23,8 @@ except ImportError:  # pragma: no cover
 
 
 def describe_dns_server(ip: str) -> str:
+    if ip in {"127.0.0.1", "::1"}:
+        return f"{ip}  localhost / 本地 stub"
     if ip in KNOWN_DNS:
         return f"{ip}  {KNOWN_DNS[ip]}"
     try:

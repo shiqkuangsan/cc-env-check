@@ -82,6 +82,47 @@ class AnalyzerTests(unittest.TestCase):
         self.assertTrue(any("相同" in f.title for f in findings))
         self.assertTrue(summary.startswith("⚠️"))
 
+    def test_local_stub_dns_with_same_region_exit_does_not_warn_overseas(self):
+        report = _base(
+            local={
+                "lan_ip": CheckResult(status="ok", value="192.168.1.2", source="socket"),
+                "ipv6": CheckResult(status="warning", value="已禁用", source="socket"),
+                "dns_servers": CheckResult(status="ok", value=["127.0.0.1"], source="scutil"),
+                "proxy_envs": CheckResult(status="ok", value={"HTTPS_PROXY": "http://127.0.0.1:7890"}, source="env"),
+            },
+            public_network=CheckResult(
+                status="ok",
+                value={"ip": "1.2.3.4", "country": "Taiwan", "country_code": "TW", "timezone": "Asia/Taipei"},
+                source="ipapi.co",
+            ),
+            timezone=CheckResult(status="ok", value="match", source="comparison"),
+            cf_trace=CheckResult(
+                status="ok",
+                source="cdn-cgi/trace",
+                value={"ip": "1.2.3.4", "loc": "TW", "colo": "KHH"},
+            ),
+        )
+        findings, _ = analyze(report)
+        self.assertFalse(any("DNS 走本地路由" in f.title for f in findings))
+
+    def test_local_dns_with_overseas_exit_warns_when_timezone_mismatches(self):
+        report = _base(
+            local={
+                "lan_ip": CheckResult(status="ok", value="192.168.1.2", source="socket"),
+                "ipv6": CheckResult(status="warning", value="已禁用", source="socket"),
+                "dns_servers": CheckResult(status="ok", value=["192.168.1.1"], source="scutil"),
+                "proxy_envs": CheckResult(status="ok", value={"HTTPS_PROXY": "http://127.0.0.1:7890"}, source="env"),
+            },
+            public_network=CheckResult(
+                status="ok",
+                value={"ip": "1.2.3.4", "country": "United States", "country_code": "US", "timezone": "America/Los_Angeles"},
+                source="ipapi.co",
+            ),
+            timezone=CheckResult(status="error", value="offset_mismatch", source="comparison"),
+        )
+        findings, _ = analyze(report)
+        self.assertTrue(any("DNS 走本地路由" in f.title for f in findings))
+
     def test_high_risk_ip(self):
         report = _base(
             reputation={

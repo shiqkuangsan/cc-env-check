@@ -354,8 +354,11 @@ def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, s
         if tun.status == "ok":
             tunv = tun.value or {}
             if tunv.get("detected"):
-                interfaces = ", ".join(tunv.get("interfaces") or [])
-                detail = interfaces or L["phrase_tun_detected"]
+                interfaces_list = tunv.get("interfaces") or []
+                if len(interfaces_list) > 3:
+                    detail = L["phrase_tun_interface_count"].format(count=len(interfaces_list))
+                else:
+                    detail = ", ".join(interfaces_list) or L["phrase_tun_detected"]
                 rows.append((L["tun_mode"], _paint("warning", f"{detail}  {_tag(L['phrase_tun_intercept_hint'])}")))
             else:
                 rows.append((L["tun_mode"], _paint("ok", L["phrase_tun_not_detected"])))

@@ -235,7 +235,24 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
         and public_country.lower() not in {"china", "中国"}
     ):
         local_dns = any(_is_private_or_local(ip) for ip in dns_result.value)
-        if local_dns:
+        timezone_mismatch = bool(report.timezone and report.timezone.status == "error")
+        cf_loc_mismatch = False
+        if (
+            report.cf_trace
+            and report.cf_trace.status == "ok"
+            and isinstance(report.cf_trace.value, dict)
+            and report.public_network
+            and report.public_network.status == "ok"
+            and isinstance(report.public_network.value, dict)
+        ):
+            cf_loc = (report.cf_trace.value.get("loc") or "").strip().upper()
+            pub_cc = (
+                report.public_network.value.get("country_code")
+                or report.public_network.value.get("country")
+                or ""
+            ).strip().upper()
+            cf_loc_mismatch = bool(cf_loc and pub_cc and len(cf_loc) == 2 and len(pub_cc) == 2 and cf_loc != pub_cc)
+        if local_dns and (timezone_mismatch or cf_loc_mismatch):
             _append(
                 findings,
                 "warning",
