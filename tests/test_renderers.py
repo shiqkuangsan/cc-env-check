@@ -156,3 +156,68 @@ class RendererTests(unittest.TestCase):
         self.assertIn("dnsmasq / fake-ip / TUN", rendered)
         self.assertIn("TUN 模式", rendered)
         self.assertIn("结果不具判定力", rendered)
+
+    def test_render_table_marks_dual_stack_proxy_skip(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="warning", source="skipped"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            dual_stack=CheckResult(
+                status="warning",
+                source="dual-stack",
+                error="dual-stack skipped because proxy-configured env makes family-specific egress ambiguous",
+            ),
+            metadata={"platform": "Darwin", "python": "3.9.6"},
+        )
+
+        rendered = render_table(report)
+
+        self.assertIn("双栈对比", rendered)
+        self.assertIn("已跳过", rendered)
+        self.assertIn("代理环境", rendered)
+
+    def test_build_json_payload_includes_purity_v2_fields(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "8.8.8.8"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            special_range=CheckResult(
+                status="ok",
+                source="special-range",
+                value={"kind": "public", "label": "Public", "is_special": False},
+            ),
+            network_info=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"prefix": "8.8.8.0/24", "asns": ["15169"]},
+            ),
+            rir=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"resource": "8.8.8.8/32", "rirs": ["ARIN"]},
+            ),
+            routing_status=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"announced": True, "origins": ["15169"]},
+            ),
+            rpki=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"status": "valid"},
+            ),
+            purity_verdict="likely-isp-native",
+            purity_confidence="high",
+        )
+
+        payload = build_json_payload(report)
+
+        self.assertEqual(payload["special_range"]["value"]["kind"], "public")
+        self.assertEqual(payload["network_info"]["value"]["prefix"], "8.8.8.0/24")
+        self.assertEqual(payload["rir"]["value"]["rirs"], ["ARIN"])
+        self.assertEqual(payload["routing_status"]["value"]["announced"], True)
+        self.assertEqual(payload["rpki"]["value"]["status"], "valid")
+        self.assertEqual(payload["purity_verdict"], "likely-isp-native")
+        self.assertEqual(payload["purity_confidence"], "high")

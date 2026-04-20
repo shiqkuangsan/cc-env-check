@@ -6,6 +6,7 @@ import os
 import sys
 
 from .collectors import describe_dns_server
+from .i18n import labels as _labels_for
 from .models import CheckResult, DiagnosticReport, Finding
 
 
@@ -32,6 +33,26 @@ def build_json_payload(report: DiagnosticReport) -> dict:
         payload["dual_stack"] = report.dual_stack.to_dict()
     if report.proxy_effective is not None:
         payload["proxy_effective"] = report.proxy_effective.to_dict()
+    if report.cf_trace is not None:
+        payload["cf_trace"] = report.cf_trace.to_dict()
+    if report.asn_type is not None:
+        payload["asn_type"] = report.asn_type.to_dict()
+    if report.spamhaus_drop is not None:
+        payload["spamhaus_drop"] = report.spamhaus_drop.to_dict()
+    if report.special_range is not None:
+        payload["special_range"] = report.special_range.to_dict()
+    if report.network_info is not None:
+        payload["network_info"] = report.network_info.to_dict()
+    if report.rir is not None:
+        payload["rir"] = report.rir.to_dict()
+    if report.routing_status is not None:
+        payload["routing_status"] = report.routing_status.to_dict()
+    if report.rpki is not None:
+        payload["rpki"] = report.rpki.to_dict()
+    if report.purity_verdict:
+        payload["purity_verdict"] = report.purity_verdict
+    if report.purity_confidence:
+        payload["purity_confidence"] = report.purity_confidence
     if report.findings:
         payload["findings"] = [f.to_dict() for f in report.findings]
     if report.summary:
@@ -41,6 +62,69 @@ def build_json_payload(report: DiagnosticReport) -> dict:
 
 def render_json(report: DiagnosticReport) -> str:
     return json.dumps(build_json_payload(report), ensure_ascii=False, indent=2)
+
+
+_ANSI_RE = None
+
+
+def _strip_ansi(text: str) -> str:
+    global _ANSI_RE
+    if _ANSI_RE is None:
+        import re
+        _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+    return _ANSI_RE.sub("", text)
+
+
+def render_markdown(report: DiagnosticReport, lang: str = "zh") -> str:
+    labels = _labels_for(lang)
+    lines: list[str] = []
+    meta = report.metadata or {}
+    lines.append(f"# {labels['title']}")
+    lines.append("")
+    if meta:
+        parts = []
+        if meta.get("platform"):
+            parts.append(f"platform={meta['platform']}")
+        if meta.get("python"):
+            parts.append(f"python={meta['python']}")
+        if meta.get("generated_at"):
+            parts.append(f"generated={meta['generated_at']}")
+        if parts:
+            lines.append("> " + " · ".join(parts))
+            lines.append("")
+    if report.summary:
+        lines.append(f"**Summary**: {report.summary}")
+        lines.append("")
+
+    rows = _table_rows(report, lang)
+    lines.append(f"| {labels['table_col_check']} | {labels['table_col_value']} |")
+    lines.append("| --- | --- |")
+    for label, value in rows:
+        if not label and not value:
+            continue
+        clean_value = _strip_ansi(value).replace("|", "\\|")
+        label_out = label or ""
+        lines.append(f"| {label_out} | {clean_value} |")
+    lines.append("")
+
+    if report.findings:
+        header_text = labels["findings_header"].replace("⚑", "").strip()
+        lines.append(f"## {header_text}")
+        lines.append("")
+        severity_icon = {"critical": "❌", "error": "⚠️", "warning": "⚠️", "info": "ℹ️"}
+        for idx, finding in enumerate(report.findings[:10], start=1):
+            icon = severity_icon.get(finding.severity, "•")
+            lines.append(f"{idx}. {icon} **{finding.title}** — {finding.advice}")
+        lines.append("")
+
+    if report.warnings:
+        lines.append(f"## {labels['warnings_header']}")
+        lines.append("")
+        for warning in report.warnings:
+            lines.append(f"- {warning}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _color_enabled() -> bool:
@@ -145,15 +229,16 @@ def _public_ip_hint(proxy_checked: bool, proxy_envs: dict, system_proxy: CheckRe
     return _tag("未使用代理")
 
 
-def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
+def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, str]]:
+    L = _labels_for(lang)
     rows: list[tuple[str, str]] = []
     if report.local.get("lan_ip"):
-        rows.append(("局域网 IP", _show_result(report.local["lan_ip"])))
+        rows.append((L["lan_ip"], _show_result(report.local["lan_ip"])))
     if report.local.get("ipv6"):
         ipv6 = report.local["ipv6"]
         proxy_envs = (report.local.get("proxy_envs") or CheckResult(status="ok", value={})).value or {}
         rows.append((
-            "IPv6 地址",
+            L["ipv6"],
             f"{_show_result(ipv6)}  {_ipv6_hint(ipv6, proxy_envs)}",
         ))
 
@@ -162,27 +247,27 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
         if dns_result.status == "ok":
             servers = [describe_dns_server(server) for server in dns_result.value]
             if servers:
-                rows.append(("DNS 服务器", _paint(dns_result.status, servers[0])))
+                rows.append((L["dns_servers"], _paint(dns_result.status, servers[0])))
                 for item in servers[1:]:
                     rows.append(("", _paint(dns_result.status, item)))
             else:
-                rows.append(("DNS 服务器", _show_result(dns_result)))
+                rows.append((L["dns_servers"], _show_result(dns_result)))
         else:
-            rows.append(("DNS 服务器", _show_result(dns_result)))
+            rows.append((L["dns_servers"], _show_result(dns_result)))
 
     if report.dns_pollution is not None:
         pol = report.dns_pollution
         if pol.status == "ok":
-            rows.append(("DNS 污染检测", _paint("ok", "本地与 DoH 结果一致")))
+            rows.append((L["dns_pollution"], _paint("ok", L["phrase_consistent_doh"])))
         elif pol.status == "error":
-            rows.append(("DNS 污染检测", _paint("error", f"不一致 {_tag('疑似被污染')}")))
+            rows.append((L["dns_pollution"], _paint("error", f"{L['phrase_disjoint']} {_tag(L['phrase_suspect_polluted'])}")))
         elif pol.details.get("reason") == "local_stub_mismatch":
             rows.append((
-                "DNS 污染检测",
-                _paint("warning", f"本地 stub 与 DoH 不同  {_tag('dnsmasq / fake-ip / TUN 可能导致')}"),
+                L["dns_pollution"],
+                _paint("warning", f"{L['phrase_stub_mismatch']}  {_tag(L['phrase_stub_hint'])}"),
             ))
         else:
-            rows.append(("DNS 污染检测", _show_result(pol, fallback="无法判断")))
+            rows.append((L["dns_pollution"], _show_result(pol, fallback=L["phrase_undetermined"])))
 
     rows.append(("", ""))
 
@@ -195,23 +280,23 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
         ip_line = value.get("ip", "-")
         if proxy_hint:
             ip_line += "  " + proxy_hint
-        rows.append(("公网 IP", _paint(public_result.status, ip_line)))
+        rows.append((L["public_ip"], _paint(public_result.status, ip_line)))
         rows.append(
             (
-                "国家 / 省份",
+                L["country_region"],
                 _paint(
                     public_result.status,
                     f"{value.get('country', '-')} / {value.get('region', '-')}",
                 ),
             )
         )
-        rows.append(("城市", _paint(public_result.status, value.get("city", "-"))))
-        rows.append(("ISP(互联网服务商)", _paint(public_result.status, value.get("isp", "-"))))
-        rows.append(("组织", _paint(public_result.status, value.get("org", "-"))))
-        rows.append(("所处时区", _paint(public_result.status, value.get("timezone", "-"))))
-        rows.append(("公网数据源", value.get("source", public_result.source) or public_result.source))
+        rows.append((L["city"], _paint(public_result.status, value.get("city", "-"))))
+        rows.append((L["isp"], _paint(public_result.status, value.get("isp", "-"))))
+        rows.append((L["org"], _paint(public_result.status, value.get("org", "-"))))
+        rows.append((L["timezone"], _paint(public_result.status, value.get("timezone", "-"))))
+        rows.append((L["public_source"], value.get("source", public_result.source) or public_result.source))
     elif public_result.status == "error":
-        rows.append(("公网请求", _show_result(public_result)))
+        rows.append((L["public_request"], _show_result(public_result)))
 
     if report.dual_stack is not None:
         ds = report.dual_stack
@@ -220,21 +305,27 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
         v6 = dsv.get("v6") or {}
         if ds.status == "ok":
             rows.append((
-                "双栈对比",
+                L["dual_stack"],
                 _paint("ok", f"v4 {v4.get('country','?')} | v6 {v6.get('country','?')}"),
             ))
         elif ds.status == "error":
             rows.append((
-                "双栈对比",
+                L["dual_stack"],
                 _paint("error", f"v4={v4.get('country','?')} ≠ v6={v6.get('country','?')}"),
             ))
         else:
-            v4_label = v4.get("country", "无") if v4 else ("失败" if dsv.get("v4_error") else "无")
-            v6_label = v6.get("country", "无") if v6 else ("无 IPv6" if dsv.get("v6_error") else "无")
-            rows.append((
-                "双栈对比",
-                _paint("warning", f"v4={v4_label} | v6={v6_label}"),
-            ))
+            if (ds.error or "").startswith("dual-stack skipped because proxy-configured env"):
+                rows.append((
+                    L["dual_stack"],
+                    _paint("warning", L["phrase_dual_skipped_proxy"]),
+                ))
+            else:
+                v4_label = v4.get("country", L["phrase_none"]) if v4 else (L["phrase_fail"] if dsv.get("v4_error") else L["phrase_none"])
+                v6_label = v6.get("country", L["phrase_none"]) if v6 else (L["phrase_no_ipv6"] if dsv.get("v6_error") else L["phrase_none"])
+                rows.append((
+                    L["dual_stack"],
+                    _paint("warning", f"v4={v4_label} | v6={v6_label}"),
+                ))
 
     rows.append(("", ""))
 
@@ -243,7 +334,7 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             for key, value in proxy_envs_value.items():
                 rows.append((key, _paint("warning", value)))
         else:
-            rows.append(("环境变量代理", _paint("ok", "未设置")))
+            rows.append((L["proxy_env_default"], _paint("ok", L["phrase_not_set"])))
 
     if report.system_proxy is not None:
         sp = report.system_proxy
@@ -251,12 +342,12 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             spv = sp.value or {}
             if spv.get("enabled"):
                 proxies = spv.get("proxies") or {}
-                summary = ", ".join(f"{k}={v}" for k, v in proxies.items()) or "已开启"
-                rows.append(("系统代理", _paint("warning", summary)))
+                summary = ", ".join(f"{k}={v}" for k, v in proxies.items()) or L["phrase_enabled"]
+                rows.append((L["system_proxy"], _paint("warning", summary)))
             else:
-                rows.append(("系统代理", _paint("ok", "未开启")))
+                rows.append((L["system_proxy"], _paint("ok", L["phrase_disabled"])))
         else:
-            rows.append(("系统代理", _show_result(sp, fallback="未知")))
+            rows.append((L["system_proxy"], _show_result(sp, fallback=L["phrase_unknown"])))
 
     if report.tun_mode is not None:
         tun = report.tun_mode
@@ -264,66 +355,171 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             tunv = tun.value or {}
             if tunv.get("detected"):
                 interfaces = ", ".join(tunv.get("interfaces") or [])
-                detail = interfaces or "已检测到"
-                rows.append(("TUN 模式", _paint("warning", f"{detail}  {_tag('可能接管直连探测')}")))
+                detail = interfaces or L["phrase_tun_detected"]
+                rows.append((L["tun_mode"], _paint("warning", f"{detail}  {_tag(L['phrase_tun_intercept_hint'])}")))
             else:
-                rows.append(("TUN 模式", _paint("ok", "未检测到")))
+                rows.append((L["tun_mode"], _paint("ok", L["phrase_tun_not_detected"])))
         else:
-            rows.append(("TUN 模式", _show_result(tun, fallback="未知")))
+            rows.append((L["tun_mode"], _show_result(tun, fallback=L["phrase_unknown"])))
 
     if report.proxy_effective is not None:
         pe = report.proxy_effective
         pev = pe.value if isinstance(pe.value, dict) else {}
         if pe.status == "ok":
             rows.append((
-                "代理生效验证",
-                _paint("ok", f"代理 {pev.get('proxied_ip','-')} ≠ 直连 {pev.get('direct_ip','-')}"),
+                L["proxy_effective"],
+                _paint("ok", L["phrase_proxy_neq_direct"].format(
+                    proxied=pev.get('proxied_ip','-'),
+                    direct=pev.get('direct_ip','-'),
+                )),
             ))
         elif pe.status == "error":
             rows.append((
-                "代理生效验证",
-                _paint("error", f"代理 = 直连 {pev.get('direct_ip','-')}  {_tag('env 代理可能被旁路')}"),
+                L["proxy_effective"],
+                _paint("error", f"{L['phrase_proxy_eq_direct']} {pev.get('direct_ip','-')}  {_tag(L['phrase_proxy_bypassed_hint'])}"),
             ))
         else:
             if pe.details.get("reason") == "tun_intercept":
                 rows.append((
-                    "代理生效验证",
-                    _paint("warning", f"直连探测被 TUN 接管  {_tag('结果不具判定力')}"),
+                    L["proxy_effective"],
+                    _paint("warning", f"{L['phrase_direct_tun_intercepted']}  {_tag(L['phrase_not_decisive'])}"),
                 ))
             else:
                 rows.append((
-                    "代理生效验证",
-                    _paint("warning", f"直连探测失败  {_tag('可能被系统代理 / tun 拦截')}"),
+                    L["proxy_effective"],
+                    _paint("warning", f"{L['phrase_direct_probe_failed']}  {_tag(L['phrase_proxy_tun_block_hint'])}"),
                 ))
 
     risk_result = report.reputation.get("risk")
     if risk_result:
         if risk_result.value:
             value = risk_result.value
-            proxy_flag = "是" if value.get("proxy") else "否"
+            proxy_flag = L["phrase_yes"] if value.get("proxy") else L["phrase_no"]
             risk_line = f"{value.get('risk_score', '-')}/100 {value.get('risk_level', '-')}"
             if value.get("type"):
-                risk_line += f"  类型 {value['type']}"
-            risk_line += f"  代理 {proxy_flag}"
-            rows.append(("IP 风险查询", _paint(risk_result.status, risk_line)))
+                risk_line += f"  {L['phrase_risk_type']} {value['type']}"
+            risk_line += f"  {L['phrase_risk_proxy']} {proxy_flag}"
+            rows.append((L["ip_risk"], _paint(risk_result.status, risk_line)))
         else:
-            rows.append(("IP 风险查询", _show_result(risk_result)))
+            rows.append((L["ip_risk"], _show_result(risk_result)))
 
     abuse_result = report.reputation.get("abuse")
     if abuse_result:
         if abuse_result.value:
             value = abuse_result.value
             if not value.get("appears"):
-                rows.append(("垃圾滥用记录", _paint("ok", "未收录  低风险 ✓")))
+                rows.append((L["abuse"], _paint("ok", L["phrase_abuse_clean"])))
             else:
                 summary = (
-                    f"{value.get('confidence', 0):.1f}/100  举报 {value.get('frequency', 0)} 次"
+                    f"{value.get('confidence', 0):.1f}/100  {L['phrase_abuse_reports']} {value.get('frequency', 0)} {L['phrase_abuse_times']}"
                 )
-                rows.append(("垃圾滥用记录", _paint(abuse_result.status, summary)))
+                rows.append((L["abuse"], _paint(abuse_result.status, summary)))
                 if value.get("last_seen"):
-                    rows.append(("", _paint(abuse_result.status, f"最近举报 {value['last_seen']}")))
+                    rows.append(("", _paint(abuse_result.status, f"{L['phrase_abuse_last_seen']} {value['last_seen']}")))
         else:
-            rows.append(("垃圾滥用记录", _show_result(abuse_result)))
+            rows.append((L["abuse"], _show_result(abuse_result)))
+
+    if report.cf_trace is not None:
+        cft = report.cf_trace
+        if cft.status == "ok" and isinstance(cft.value, dict):
+            cv = cft.value
+            parts = []
+            if cv.get("loc"):
+                parts.append(cv["loc"])
+            if cv.get("colo"):
+                parts.append(f"colo={cv['colo']}")
+            extras = []
+            if cv.get("warp") and cv["warp"] != "off":
+                extras.append(f"warp={cv['warp']}")
+            if cv.get("gateway") and cv["gateway"] != "off":
+                extras.append(f"gateway={cv['gateway']}")
+            line = " / ".join(parts) if parts else "-"
+            if extras:
+                line += "  [" + " ".join(extras) + "]"
+            rows.append((L["cf_trace"], _paint("ok", line)))
+        else:
+            rows.append((L["cf_trace"], _show_result(cft)))
+
+    if report.asn_type is not None:
+        at = report.asn_type
+        if at.value and isinstance(at.value, dict):
+            av = at.value
+            conn_type = av.get("type") or "unknown"
+            isp = av.get("isp") or ""
+            line = conn_type if not isp else f"{conn_type}  {isp}"
+            rows.append((L["asn_type"], _paint(at.status, line)))
+        else:
+            rows.append((L["asn_type"], _show_result(at)))
+
+    if report.spamhaus_drop is not None:
+        sh = report.spamhaus_drop
+        shv = sh.value if isinstance(sh.value, dict) else {}
+        hits = shv.get("hits") or []
+        if sh.status == "ok":
+            rows.append((L["spamhaus"], _paint("ok", L["phrase_spamhaus_miss"])))
+        elif sh.status == "error" and hits:
+            first_hit = hits[0]
+            line = f"{L['phrase_spamhaus_hit']} {first_hit}"
+            rows.append((L["spamhaus"], _paint("error", line)))
+            for extra in hits[1:3]:
+                rows.append(("", _paint("error", f"{L['phrase_spamhaus_hit']} {extra}")))
+        else:
+            rows.append((L["spamhaus"], _show_result(sh)))
+
+    if report.special_range is not None:
+        sr = report.special_range
+        if sr.value and isinstance(sr.value, dict):
+            sv = sr.value
+            label = sv.get("label") or sv.get("kind") or "-"
+            if sv.get("is_special"):
+                rows.append((L["special_range"], _paint("error", f"{label}  {_tag(L['phrase_special_use'])}")))
+            else:
+                rows.append((L["special_range"], _paint("ok", label)))
+        else:
+            rows.append((L["special_range"], _show_result(sr)))
+
+    if report.network_info is not None:
+        ni = report.network_info
+        if ni.value and isinstance(ni.value, dict):
+            nv = ni.value
+            asns = ", ".join(nv.get("asns") or []) or "-"
+            rows.append((L["prefix_asn"], _paint(ni.status, f"{nv.get('prefix', '-')}  AS{asns}")))
+        else:
+            rows.append((L["prefix_asn"], _show_result(ni)))
+
+    if report.rir is not None:
+        rir = report.rir
+        if rir.value and isinstance(rir.value, dict):
+            rv = rir.value
+            rows.append((L["rir"], _paint(rir.status, " / ".join(rv.get("rirs") or ["-"]))))
+        else:
+            rows.append((L["rir"], _show_result(rir)))
+
+    if report.routing_status is not None:
+        route = report.routing_status
+        if route.value and isinstance(route.value, dict):
+            rv = route.value
+            vis = rv.get("visibility") or {}
+            line = (
+                f"{L['phrase_route_announced'] if rv.get('announced') else L['phrase_route_not_announced']}"
+                f"  v4 {L['phrase_peers']} {vis.get('v4_seen', 0)}/{vis.get('v4_total', 0)}"
+            )
+            rows.append((L["routing_status"], _paint(route.status, line)))
+        else:
+            rows.append((L["routing_status"], _show_result(route)))
+
+    if report.rpki is not None:
+        rpki = report.rpki
+        if rpki.value and isinstance(rpki.value, dict):
+            status_text = rpki.value.get("status") or "-"
+            rows.append((L["rpki"], _paint(rpki.status, status_text)))
+        else:
+            rows.append((L["rpki"], _show_result(rpki)))
+
+    if report.purity_verdict:
+        rows.append((L["purity_verdict"], report.purity_verdict))
+    if report.purity_confidence:
+        rows.append((L["purity_confidence"], report.purity_confidence))
 
     rows.append(("", ""))
 
@@ -336,20 +532,26 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             for ep in endpoints:
                 host_port = f"{ep.get('host','?')}:{ep.get('port','?')}"
                 if ep.get("reachable"):
-                    tls_ms = ep.get("tls_ms", "?")
                     status_code = ep.get("http_status") or "-"
-                    line = f"{host_port}  TLS {tls_ms}ms  HTTP {status_code}"
+                    if "tls_ms_min" in ep and "tls_ms_max" in ep and "tls_ms_med" in ep:
+                        tls_part = (
+                            f"TLS {ep['tls_ms_min']}/{ep['tls_ms_med']}/{ep['tls_ms_max']}ms"
+                        )
+                    else:
+                        tls_ms = ep.get("tls_ms", "?")
+                        tls_part = f"TLS {tls_ms}ms"
+                    line = f"{host_port}  {tls_part}  HTTP {status_code}"
                     painted = _paint("ok", line)
                 else:
-                    line = f"{host_port}  ✗ {ep.get('error','不可达')}"
+                    line = f"{host_port}  ✗ {ep.get('error', L['phrase_unreachable'])}"
                     painted = _paint("error", line)
                 if first:
-                    rows.append(("Anthropic 端点", painted))
+                    rows.append((L["anthropic_endpoints"], painted))
                     first = False
                 else:
                     rows.append(("", painted))
         else:
-            rows.append(("Anthropic 端点", _show_result(ant, fallback="未测")))
+            rows.append((L["anthropic_endpoints"], _show_result(ant, fallback=L["phrase_not_tested"])))
 
     rows.append(("", ""))
 
@@ -357,7 +559,7 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
         cli_value = report.cli_timezone.value
         rows.append(
             (
-                "CLI 时区",
+                L["cli_timezone"],
                 _paint(
                     report.cli_timezone.status,
                     f"{cli_value.get('name', 'Unknown')}  ({_utc_string(cli_value.get('offset_seconds', 0))})",
@@ -365,7 +567,7 @@ def _table_rows(report: DiagnosticReport) -> list[tuple[str, str]]:
             )
         )
     if report.timezone.value != "skipped":
-        rows.append(("时区一致性", _paint(report.timezone.status, report.timezone.value or "-")))
+        rows.append((L["timezone_match"], _paint(report.timezone.status, report.timezone.value or "-")))
     return rows
 
 
@@ -379,10 +581,11 @@ def _format_summary_banner(summary: str) -> str:
     return _paint("warning", summary)
 
 
-def _format_findings(findings: list[Finding], limit: int = 3) -> list[str]:
+def _format_findings(findings: list[Finding], limit: int = 3, lang: str = "zh") -> list[str]:
     if not findings:
         return []
-    lines = [f"  {C.BOLD}⚑ 优先处理建议{C.RESET}"]
+    labels = _labels_for(lang)
+    lines = [f"  {C.BOLD}{labels['findings_header']}{C.RESET}"]
     severity_icon = {"critical": "❌", "error": "⚠️ ", "warning": "⚠️ ", "info": "ℹ️ "}
     severity_status = {"critical": "error", "error": "error", "warning": "warning", "info": "ok"}
     for idx, f in enumerate(findings[:limit], start=1):
@@ -393,8 +596,9 @@ def _format_findings(findings: list[Finding], limit: int = 3) -> list[str]:
     return lines
 
 
-def render_table(report: DiagnosticReport, verbose: bool = False) -> str:
-    rows = _table_rows(report)
+def render_table(report: DiagnosticReport, verbose: bool = False, lang: str = "zh") -> str:
+    labels = _labels_for(lang)
+    rows = _table_rows(report, lang)
     while rows and rows[0] == ("", ""):
         rows.pop(0)
     while rows and rows[-1] == ("", ""):
@@ -403,7 +607,7 @@ def render_table(report: DiagnosticReport, verbose: bool = False) -> str:
     right_width = 54
     output: list[str] = []
     output.append(
-        f"  {C.BOLD}IP & 环境检测工具{C.RESET}  "
+        f"  {C.BOLD}{labels['title']}{C.RESET}  "
         f"{C.GRAY}({report.metadata.get('platform', '-')} / Python {report.metadata.get('python', '-')}){C.RESET}"
     )
     banner = _format_summary_banner(report.summary)
@@ -425,7 +629,7 @@ def render_table(report: DiagnosticReport, verbose: bool = False) -> str:
         output.append(f"  ║ {label}{left_padding} │ {value}{right_padding} ║")
     output.append(f"  ╚{'═' * (left_width + 2)}╧{'═' * (right_width + 2)}╝")
 
-    finding_lines = _format_findings(report.findings)
+    finding_lines = _format_findings(report.findings, lang=lang)
     if finding_lines:
         output.append("")
         output.extend(finding_lines)
@@ -461,6 +665,22 @@ def render_table(report: DiagnosticReport, verbose: bool = False) -> str:
             verbose_lines.append(f"- dual_stack [{report.dual_stack.source}]: {report.dual_stack.error}")
         if report.proxy_effective and report.proxy_effective.error:
             verbose_lines.append(f"- proxy_effective [{report.proxy_effective.source}]: {report.proxy_effective.error}")
+        if report.cf_trace and report.cf_trace.error:
+            verbose_lines.append(f"- cf_trace [{report.cf_trace.source}]: {report.cf_trace.error}")
+        if report.asn_type and report.asn_type.error:
+            verbose_lines.append(f"- asn_type [{report.asn_type.source}]: {report.asn_type.error}")
+        if report.spamhaus_drop and report.spamhaus_drop.error:
+            verbose_lines.append(f"- spamhaus_drop [{report.spamhaus_drop.source}]: {report.spamhaus_drop.error}")
+        if report.special_range and report.special_range.error:
+            verbose_lines.append(f"- special_range [{report.special_range.source}]: {report.special_range.error}")
+        if report.network_info and report.network_info.error:
+            verbose_lines.append(f"- network_info [{report.network_info.source}]: {report.network_info.error}")
+        if report.rir and report.rir.error:
+            verbose_lines.append(f"- rir [{report.rir.source}]: {report.rir.error}")
+        if report.routing_status and report.routing_status.error:
+            verbose_lines.append(f"- routing_status [{report.routing_status.source}]: {report.routing_status.error}")
+        if report.rpki and report.rpki.error:
+            verbose_lines.append(f"- rpki [{report.rpki.source}]: {report.rpki.error}")
         if verbose_lines:
             output.append("")
             output.append("调试信息:")

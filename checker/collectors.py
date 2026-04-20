@@ -33,15 +33,144 @@ def describe_dns_server(ip: str) -> str:
     return ip
 
 
-def collect_lan_ip() -> CheckResult:
+FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+INTERFACE_SKIP_PREFIXES = (
+    "utun",
+    "gif",
+    "stf",
+    "awdl",
+    "llw",
+    "lo",
+    "anpi",
+    "bridge",
+    "tap",
+    "tun",
+    "docker",
+    "veth",
+    "vmnet",
+)
+
+
+def _is_usable_lan_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return False
+    if addr.version == 4 and addr in FAKE_IP_NET:
+        return False
+    return True
+
+
+def _enumerate_physical_ipv4(platform_name: str, runner) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if platform_name == "Darwin":
+        try:
+            code, stdout, _ = _run_command(runner, ["ifconfig"], timeout=3)
+        except Exception:
+            return pairs
+        if code != 0:
+            return pairs
+        current: str | None = None
+        for raw in stdout.splitlines():
+            if raw and not raw.startswith((" ", "\t")):
+                name = raw.split(":", 1)[0].strip()
+                current = name or None
+                continue
+            line = raw.strip()
+            if current and line.startswith("inet ") and "inet6" not in line:
+                parts = line.split()
+                if len(parts) >= 2:
+                    pairs.append((current, parts[1]))
+    elif platform_name == "Windows":
+        try:
+            code, stdout, _ = _run_command(
+                runner,
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-NetIPAddress -AddressFamily IPv4 | "
+                    "ForEach-Object { \"$($_.InterfaceAlias)|$($_.IPAddress)\" }",
+                ],
+                timeout=5,
+            )
+        except Exception:
+            return pairs
+        if code != 0:
+            return pairs
+        for line in stdout.splitlines():
+            line = line.strip()
+            if "|" not in line:
+                continue
+            name, _, ip = line.partition("|")
+            pairs.append((name.strip(), ip.strip()))
+    else:
+        try:
+            code, stdout, _ = _run_command(runner, ["ip", "-4", "-o", "addr"], timeout=3)
+        except Exception:
+            return pairs
+        if code != 0:
+            return pairs
+        for raw in stdout.splitlines():
+            parts = raw.split()
+            if len(parts) < 4:
+                continue
+            name = parts[1]
+            ip_cidr = parts[3]
+            ip = ip_cidr.split("/", 1)[0]
+            pairs.append((name, ip))
+    return pairs
+
+
+def _select_physical_lan_ip(platform_name: str, runner) -> tuple[str, str] | None:
+    for name, ip in _enumerate_physical_ipv4(platform_name, runner):
+        if any(name.startswith(prefix) for prefix in INTERFACE_SKIP_PREFIXES):
+            continue
+        if _is_usable_lan_ip(ip):
+            return name, ip
+    return None
+
+
+def collect_lan_ip(platform_name: str | None = None, runner=None) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+    socket_ip: str | None = None
+    socket_error: str | None = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.connect(("8.8.8.8", 80))
-        value = sock.getsockname()[0]
+        socket_ip = sock.getsockname()[0]
         sock.close()
-        return CheckResult(status="ok", value=value, source="socket")
     except Exception as exc:  # noqa: BLE001
-        return CheckResult(status="error", source="socket", error=str(exc))
+        socket_error = str(exc)
+
+    if socket_ip and _is_usable_lan_ip(socket_ip):
+        return CheckResult(status="ok", value=socket_ip, source="socket")
+
+    picked = _select_physical_lan_ip(platform_name, runner)
+    if picked:
+        name, ip = picked
+        details = {"interface": name}
+        if socket_ip:
+            details["socket_ip"] = socket_ip
+            details["reason"] = "socket returned TUN/fake-ip"
+        return CheckResult(
+            status="ok",
+            value=ip,
+            source=f"interface:{name}",
+            details=details,
+        )
+
+    if socket_ip:
+        return CheckResult(
+            status="warning",
+            value=socket_ip,
+            source="socket",
+            error="socket returned TUN/fake-ip and no usable physical interface found",
+        )
+    return CheckResult(status="error", source="socket", error=socket_error or "lan ip lookup failed")
 
 
 def collect_ipv6() -> CheckResult:
@@ -550,6 +679,31 @@ def _probe_endpoint(host: str, port: int, timeout: int) -> dict:
     return result
 
 
+def _aggregate_samples(samples: list[dict]) -> dict:
+    if not samples:
+        return {}
+    reachable_samples = [s for s in samples if s.get("reachable")]
+    base = reachable_samples[-1] if reachable_samples else samples[-1]
+    aggregate = dict(base)
+    aggregate["samples"] = len(samples)
+    aggregate["reachable_count"] = len(reachable_samples)
+    if reachable_samples:
+        aggregate["reachable"] = True
+        for key in ("tcp_ms", "tls_ms"):
+            values = sorted(int(s[key]) for s in reachable_samples if s.get(key) is not None)
+            if values:
+                aggregate[f"{key}_min"] = values[0]
+                aggregate[f"{key}_max"] = values[-1]
+                aggregate[f"{key}_med"] = values[len(values) // 2]
+                aggregate[key] = aggregate[f"{key}_med"]
+    else:
+        aggregate["reachable"] = False
+        errors = [s.get("error") for s in samples if s.get("error")]
+        if errors:
+            aggregate["error"] = errors[-1]
+    return aggregate
+
+
 def collect_anthropic_endpoints(
     hosts: tuple[str, ...] = (
         "api.anthropic.com",
@@ -557,13 +711,19 @@ def collect_anthropic_endpoints(
         "console.anthropic.com",
     ),
     timeout: int = 6,
+    samples: int = 1,
     probe: Callable[[str, int, int], dict] | None = None,
 ) -> CheckResult:
     probe = probe or _probe_endpoint
+    samples = max(1, int(samples))
     endpoints: list[dict] = []
     reachable_count = 0
     for host in hosts:
-        data = probe(host, 443, timeout)
+        if samples == 1:
+            data = probe(host, 443, timeout)
+        else:
+            raw = [probe(host, 443, timeout) for _ in range(samples)]
+            data = _aggregate_samples(raw)
         endpoints.append(data)
         if data.get("reachable"):
             reachable_count += 1

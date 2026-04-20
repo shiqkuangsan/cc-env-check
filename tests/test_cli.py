@@ -199,6 +199,29 @@ class CLITests(unittest.TestCase):
 
         self.assertNotIn("fake_dual_stack", submitted)
 
+    @patch("checker.cli.fetch_dual_stack")
+    @patch("checker.cli.fetch_public_network_info")
+    def test_build_report_skips_dual_stack_when_proxy_env_present(
+        self,
+        mock_public,
+        mock_dual_stack,
+    ):
+        mock_public.return_value = CheckResult(
+            status="ok",
+            value={"ip": "203.0.113.10", "timezone": "Asia/Taipei"},
+            source="ipapi.co",
+        )
+
+        report = build_report(
+            check="dual-stack",
+            env={"HTTPS_PROXY": "http://127.0.0.1:7890"},
+            progress=lambda _: None,
+        )
+
+        self.assertEqual(report.dual_stack.status, "warning")
+        self.assertIn("proxy", report.dual_stack.error or "")
+        mock_dual_stack.assert_not_called()
+
     def test_apply_contextual_interpretation_downgrades_loopback_dns_mismatch(self):
         report = DiagnosticReport(
             local={
@@ -215,10 +238,10 @@ class CLITests(unittest.TestCase):
             ),
         )
 
-        updated = apply_contextual_interpretation(report)
+        apply_contextual_interpretation(report)
 
-        self.assertEqual(updated.dns_pollution.status, "warning")
-        self.assertEqual(updated.dns_pollution.details["reason"], "local_stub_mismatch")
+        self.assertEqual(report.dns_pollution.status, "warning")
+        self.assertEqual(report.dns_pollution.details["reason"], "local_stub_mismatch")
 
     def test_apply_contextual_interpretation_downgrades_proxy_effective_under_tun(self):
         report = DiagnosticReport(
@@ -241,7 +264,7 @@ class CLITests(unittest.TestCase):
             ),
         )
 
-        updated = apply_contextual_interpretation(report)
+        apply_contextual_interpretation(report)
 
-        self.assertEqual(updated.proxy_effective.status, "warning")
-        self.assertEqual(updated.proxy_effective.details["reason"], "tun_intercept")
+        self.assertEqual(report.proxy_effective.status, "warning")
+        self.assertEqual(report.proxy_effective.details["reason"], "tun_intercept")

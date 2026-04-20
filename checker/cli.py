@@ -27,13 +27,23 @@ from .collectors import (
 from .models import CheckResult, DiagnosticReport
 from .providers import (
     URLJSONClient,
+    classify_special_range,
+    fetch_asn_type,
+    fetch_cloudflare_trace,
     fetch_dual_stack,
+    fetch_network_info,
     fetch_proxy_effective,
     fetch_proxycheck_risk,
     fetch_public_network_info,
+    fetch_rir,
+    fetch_routing_status,
+    fetch_rpki_status,
+    fetch_spamhaus_drop,
     fetch_stopforumspam,
 )
-from .renderers import render_json, render_table
+from .renderers import build_json_payload, render_json, render_markdown, render_table
+from . import compare as compare_module
+from . import history as history_module
 
 CHECK_ITEMS = {
     "all",
@@ -49,12 +59,40 @@ CHECK_ITEMS = {
     "timezone",
     "dual-stack",
     "proxy-effective",
+    "cf-trace",
+    "asn-type",
+    "spamhaus",
+    "special-range",
+    "network-info",
+    "rir",
+    "routing-status",
+    "rpki",
+    "purity",
 }
 
 CHECK_DEPENDENCIES = {
     "reputation": {"public"},
     "timezone": {"public"},
     "proxy-effective": {"public", "proxy", "system-proxy"},
+    "asn-type": {"public"},
+    "spamhaus": {"public"},
+    "special-range": {"public"},
+    "network-info": {"public"},
+    "rir": {"public"},
+    "routing-status": {"public", "network-info"},
+    "rpki": {"public", "network-info"},
+    "purity": {
+        "public",
+        "reputation",
+        "cf-trace",
+        "asn-type",
+        "spamhaus",
+        "special-range",
+        "network-info",
+        "rir",
+        "routing-status",
+        "rpki",
+    },
 }
 
 EXTERNAL_CHECK_ITEMS = {
@@ -64,6 +102,15 @@ EXTERNAL_CHECK_ITEMS = {
     "anthropic",
     "dual-stack",
     "proxy-effective",
+    "cf-trace",
+    "asn-type",
+    "spamhaus",
+    "special-range",
+    "network-info",
+    "rir",
+    "routing-status",
+    "rpki",
+    "purity",
 }
 
 CHECK_LABELS = {
@@ -79,6 +126,15 @@ CHECK_LABELS = {
     "anthropic": "Anthropic 端点",
     "dual-stack": "双栈",
     "proxy-effective": "代理生效",
+    "cf-trace": "Cloudflare 视角",
+    "asn-type": "ASN 类型",
+    "spamhaus": "Spamhaus DROP",
+    "special-range": "地址属性",
+    "network-info": "前缀 / ASN",
+    "rir": "RIR",
+    "routing-status": "路由状态",
+    "rpki": "RPKI",
+    "purity": "出口纯度",
 }
 
 
@@ -113,6 +169,14 @@ def _progress_message(selected_checks: set[str]) -> str | None:
         "anthropic",
         "dual-stack",
         "proxy-effective",
+        "cf-trace",
+        "asn-type",
+        "spamhaus",
+        "special-range",
+        "network-info",
+        "rir",
+        "routing-status",
+        "rpki",
     ]
     labels = [CHECK_LABELS[item] for item in ordered if item in selected_checks]
     if not labels:
@@ -131,10 +195,13 @@ def ensure_consent(assume_yes: bool = False, stream=sys.stderr) -> None:
         return
     stream.write(
         "首次运行提示：工具将向以下第三方服务发送查询（含出口 IP）：\n"
-        "  - ipapi.co / ipwho.is        （公网 IP 归属地）\n"
+        "  - ipapi.co / ipwho.is        （公网 IP 归属地 / ASN 类型）\n"
         "  - proxycheck.io              （风险评分）\n"
         "  - stopforumspam.org          （滥用记录）\n"
         "  - 1.1.1.1 / 8.8.8.8 (DoH)   （DNS 污染检测）\n"
+        "  - cloudflare.com/cdn-cgi/trace （Cloudflare 视角出口信息）\n"
+        "  - spamhaus.org/drop            （高危网段 DROP 列表，本地缓存 24h）\n"
+        "  - stat.ripe.net                （前缀 / ASN / RIR / 路由 / RPKI）\n"
         "后续不再提示。使用 --yes 跳过。\n\n"
     )
     try:
@@ -167,7 +234,14 @@ def _is_loopback_ip(value: str) -> bool:
         return False
 
 
-def apply_contextual_interpretation(report: DiagnosticReport) -> DiagnosticReport:
+def _has_proxy_env(env: dict[str, str]) -> bool:
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        if env.get(key):
+            return True
+    return False
+
+
+def apply_contextual_interpretation(report: DiagnosticReport) -> None:
     dns_result = report.local.get("dns_servers") if report.local else None
     dns_pollution = report.dns_pollution
     if (
@@ -211,8 +285,6 @@ def apply_contextual_interpretation(report: DiagnosticReport) -> DiagnosticRepor
             details=details,
         )
 
-    return report
-
 
 def build_report(
     http_client=None,
@@ -223,6 +295,7 @@ def build_report(
     target: str | None = None,
     timeout: int = 6,
     progress=None,
+    probe_samples: int = 1,
 ) -> DiagnosticReport:
     env = dict(os.environ if env is None else env)
     runner = runner or subprocess.run
@@ -235,7 +308,9 @@ def build_report(
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = {}
         if "lan" in selected_checks:
-            futures["lan_ip"] = pool.submit(collect_lan_ip)
+            futures["lan_ip"] = pool.submit(
+                collect_lan_ip, platform_name=platform_name, runner=runner
+            )
         if "ipv6" in selected_checks:
             futures["ipv6"] = pool.submit(collect_ipv6)
         if "dns" in selected_checks:
@@ -271,14 +346,35 @@ def build_report(
             )
             anthropic_hosts = anthropic_hosts + extras
         anthropic_future = pool.submit(
-            collect_anthropic_endpoints, hosts=anthropic_hosts, timeout=timeout
+            collect_anthropic_endpoints,
+            hosts=anthropic_hosts,
+            timeout=timeout,
+            samples=probe_samples,
         ) if "anthropic" in selected_checks else None
 
         public_future = pool.submit(
             fetch_public_network_info, session=http_client
         ) if "public" in selected_checks else None
 
-        message = _progress_message(selected_checks - {"dual-stack", "reputation", "proxy-effective"})
+        cf_trace_future = pool.submit(
+            fetch_cloudflare_trace, timeout=timeout
+        ) if "cf-trace" in selected_checks else None
+
+        message = _progress_message(
+            selected_checks
+            - {
+                "dual-stack",
+                "reputation",
+                "proxy-effective",
+                "asn-type",
+                "spamhaus",
+                "special-range",
+                "network-info",
+                "rir",
+                "routing-status",
+                "rpki",
+            }
+        )
         if message:
             progress(message)
         for name, fut in futures.items():
@@ -301,24 +397,41 @@ def build_report(
         dns_pollution = _resolve(dns_pollution_future)
         anthropic = _resolve(anthropic_future)
         public_network = _resolve(public_future)
+        cf_trace = _resolve(cf_trace_future)
 
     dual_stack = None
     if "dual-stack" in selected_checks:
         progress("执行检查: 双栈")
-        try:
-            dual_stack = fetch_dual_stack()
-        except Exception as exc:
-            dual_stack = CheckResult(status="error", source="dual-stack", error=str(exc))
+        if _has_proxy_env(env):
+            dual_stack = CheckResult(
+                status="warning",
+                source="dual-stack",
+                error="dual-stack skipped because proxy-configured env makes family-specific egress ambiguous",
+            )
+        else:
+            try:
+                dual_stack = fetch_dual_stack()
+            except Exception as exc:
+                dual_stack = CheckResult(status="error", source="dual-stack", error=str(exc))
 
     reputation: dict[str, CheckResult] = {}
     warnings: list[str] = []
     timezone = CheckResult(status="warning", source="comparison", value="skipped")
     proxy_effective: CheckResult | None = None
+    asn_type: CheckResult | None = None
+    spamhaus_drop: CheckResult | None = None
+    special_range: CheckResult | None = None
+    network_info: CheckResult | None = None
+    rir: CheckResult | None = None
+    routing_status: CheckResult | None = None
+    rpki: CheckResult | None = None
 
     if public_network is not None:
         if public_network.status == "ok":
             public_ip = public_network.value.get("ip", "")
             public_network.value["source"] = public_network.source
+            if "special-range" in selected_checks:
+                special_range = classify_special_range(public_ip)
             if "reputation" in selected_checks:
                 progress("执行检查: IP 风险")
                 if public_ip:
@@ -369,6 +482,83 @@ def build_report(
                         value={"proxied_ip": public_ip or "", "direct_ip": ""},
                         error="no proxy configuration detected",
                     )
+
+            if "asn-type" in selected_checks or "spamhaus" in selected_checks:
+                labels = []
+                if "asn-type" in selected_checks:
+                    labels.append("ASN 类型")
+                if "spamhaus" in selected_checks:
+                    labels.append("Spamhaus DROP")
+                if labels:
+                    progress("执行检查: " + " / ".join(labels))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as purity_pool:
+                    asn_fut = (
+                        purity_pool.submit(fetch_asn_type, public_ip, session=http_client)
+                        if "asn-type" in selected_checks
+                        else None
+                    )
+                    spamhaus_fut = (
+                        purity_pool.submit(fetch_spamhaus_drop, public_ip)
+                        if "spamhaus" in selected_checks
+                        else None
+                    )
+                    if asn_fut is not None:
+                        try:
+                            asn_type = asn_fut.result(timeout=timeout + 6)
+                        except Exception as exc:  # noqa: BLE001
+                            asn_type = CheckResult(
+                                status="warning", source="ipwho.is", error=str(exc)
+                            )
+                    if spamhaus_fut is not None:
+                        try:
+                            spamhaus_drop = spamhaus_fut.result(timeout=30)
+                        except Exception as exc:  # noqa: BLE001
+                            spamhaus_drop = CheckResult(
+                                status="warning", source="spamhaus", error=str(exc)
+                            )
+
+            if (
+                "network-info" in selected_checks
+                or "rir" in selected_checks
+                or "routing-status" in selected_checks
+                or "rpki" in selected_checks
+            ):
+                labels = []
+                if "network-info" in selected_checks:
+                    labels.append("前缀 / ASN")
+                if "rir" in selected_checks:
+                    labels.append("RIR")
+                if "routing-status" in selected_checks:
+                    labels.append("路由状态")
+                if "rpki" in selected_checks:
+                    labels.append("RPKI")
+                if labels:
+                    progress("执行检查: " + " / ".join(labels))
+
+                if "network-info" in selected_checks or "routing-status" in selected_checks or "rpki" in selected_checks:
+                    network_info = fetch_network_info(public_ip, session=http_client)
+                if "rir" in selected_checks:
+                    rir_resource = public_ip
+                    if network_info and network_info.status == "ok" and isinstance(network_info.value, dict):
+                        rir_resource = network_info.value.get("prefix") or public_ip
+                    rir = fetch_rir(rir_resource, session=http_client)
+                if "routing-status" in selected_checks:
+                    route_resource = public_ip
+                    if network_info and network_info.status == "ok" and isinstance(network_info.value, dict):
+                        route_resource = network_info.value.get("prefix") or public_ip
+                    routing_status = fetch_routing_status(route_resource, session=http_client)
+                if "rpki" in selected_checks:
+                    if network_info and network_info.status == "ok" and isinstance(network_info.value, dict):
+                        asns = network_info.value.get("asns") or []
+                        prefix = network_info.value.get("prefix") or ""
+                        first_asn = str(asns[0]) if asns else ""
+                        rpki = fetch_rpki_status(first_asn, prefix, session=http_client)
+                    else:
+                        rpki = CheckResult(
+                            status="warning",
+                            source="RIPEstat",
+                            error="missing network-info prefix/asn for RPKI lookup",
+                        )
         else:
             if "reputation" in selected_checks:
                 reputation["risk"] = CheckResult(
@@ -413,12 +603,23 @@ def build_report(
         anthropic=anthropic,
         dual_stack=dual_stack,
         proxy_effective=proxy_effective,
+        cf_trace=cf_trace,
+        asn_type=asn_type,
+        spamhaus_drop=spamhaus_drop,
+        special_range=special_range,
+        network_info=network_info,
+        rir=rir,
+        routing_status=routing_status,
+        rpki=rpki,
     )
 
-    report = apply_contextual_interpretation(report)
+    apply_contextual_interpretation(report)
     findings, summary = analyzer.analyze(report)
+    purity_verdict, purity_confidence = analyzer.compute_purity(report, findings)
     report.findings = findings
     report.summary = summary
+    report.purity_verdict = purity_verdict
+    report.purity_confidence = purity_confidence
     return report
 
 
@@ -427,6 +628,9 @@ def calculate_exit_code(report: DiagnosticReport) -> int:
         return 1
     if report.public_network.status == "error":
         return 1
+    for finding in report.findings or []:
+        if finding.severity == "critical":
+            return 1
     return 0
 
 
@@ -445,38 +649,132 @@ def parse_args(argv=None):
         help="additional hosts (comma-separated) appended to Anthropic endpoint probe",
     )
     parser.add_argument("--timeout", type=int, default=6, help="per-request HTTP timeout in seconds")
+    parser.add_argument(
+        "--probe-samples",
+        type=int,
+        default=1,
+        help="repeat Anthropic endpoint probe N times (default 1); reports min/median/max when N>1",
+    )
     parser.add_argument("--yes", action="store_true", help="skip first-run consent prompt")
+    parser.add_argument(
+        "--output",
+        choices=("table", "json", "markdown"),
+        default=None,
+        help="output format; overrides --json when both set",
+    )
+    parser.add_argument(
+        "--watch",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="refresh the table output every N seconds; disabled for json/markdown",
+    )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("A.json", "B.json"),
+        default=None,
+        help="compare two JSON reports and exit",
+    )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="append this run to the local history log (jsonl)",
+    )
+    parser.add_argument(
+        "--history-show",
+        type=int,
+        default=0,
+        metavar="N",
+        help="print the last N history entries and exit",
+    )
+    parser.add_argument(
+        "--lang",
+        choices=("zh", "en"),
+        default="zh",
+        help="output language for table/markdown labels (zh default; findings remain zh)",
+    )
     args = parser.parse_args(argv)
     if args.check not in CHECK_ITEMS:
         parser.error(f"--check must be one of: {', '.join(sorted(CHECK_ITEMS))}")
     return args
 
 
+def _resolve_output(args) -> str:
+    if args.output is not None:
+        return args.output
+    return "json" if args.as_json else "table"
+
+
+def _render_for(report: DiagnosticReport, output: str, verbose: bool, lang: str = "zh") -> str:
+    if output == "json":
+        return render_json(report)
+    if output == "markdown":
+        return render_markdown(report, lang=lang)
+    return render_table(report, verbose=verbose, lang=lang)
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
+
+    if args.compare:
+        print(compare_module.compare_files(args.compare[0], args.compare[1]), end="")
+        return 0
+
+    if args.history_show > 0:
+        entries = history_module.load_entries(limit=args.history_show)
+        print(history_module.render_history(entries), end="")
+        return 0
+
+    output = _resolve_output(args)
+    watch_interval = args.watch if args.watch and args.watch > 0 else 0
+    if watch_interval and output != "table":
+        print("--watch 仅对 table 输出生效", file=sys.stderr)
+        return 2
+
     selected_checks = _expand_checks(args.check)
     if _needs_consent(selected_checks):
         ensure_consent(assume_yes=args.yes)
 
-    progress_enabled = not args.as_json
+    progress_enabled = output == "table" and not watch_interval
     stream = sys.stderr
 
     def _progress_cb(msg: str) -> None:
         _progress(stream, msg, progress_enabled)
 
-    report = build_report(
-        check=args.check,
-        target=args.target,
-        timeout=args.timeout,
-        progress=_progress_cb,
-    )
-    _progress_done(stream, progress_enabled)
+    def _run_once() -> tuple[DiagnosticReport, int]:
+        rep = build_report(
+            check=args.check,
+            target=args.target,
+            timeout=args.timeout,
+            probe_samples=max(1, int(args.probe_samples)),
+            progress=_progress_cb,
+        )
+        _progress_done(stream, progress_enabled)
+        return rep, calculate_exit_code(rep)
 
-    if args.as_json:
-        print(render_json(report))
-    else:
-        print(render_table(report, verbose=args.verbose))
-    return calculate_exit_code(report)
+    if watch_interval:
+        import time
+        try:
+            while True:
+                report, _exit = _run_once()
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.write(_render_for(report, output, args.verbose, args.lang) + "\n")
+                sys.stdout.flush()
+                time.sleep(watch_interval)
+        except KeyboardInterrupt:
+            return 0
+
+    report, exit_code = _run_once()
+    print(_render_for(report, output, args.verbose, args.lang))
+
+    if args.history:
+        try:
+            history_module.append_entry(build_json_payload(report))
+        except Exception as exc:  # noqa: BLE001
+            print(f"history append failed: {exc}", file=sys.stderr)
+
+    return exit_code
 
 
 if __name__ == "__main__":  # pragma: no cover
