@@ -54,5 +54,15 @@ class DiagnosticReport:
     anthropic: CheckResult | None = None
     dual_stack: CheckResult | None = None
     proxy_effective: CheckResult | None = None
+    cf_trace: CheckResult | None = None
+    asn_type: CheckResult | None = None
+    spamhaus_drop: CheckResult | None = None
+    special_range: CheckResult | None = None
+    network_info: CheckResult | None = None
+    rir: CheckResult | None = None
+    routing_status: CheckResult | None = None
+    rpki: CheckResult | None = None
+    purity_verdict: str = ""
+    purity_confidence: str = ""
     findings: list[Finding] = field(default_factory=list)
     summary: str = ""
