@@ -50,12 +50,8 @@ _OUI_TABLE: dict[str, tuple[str, str]] = {
     "C8:3A:35": ("Tenda", "home-router"),
     "00:B0:0C": ("Tenda", "home-router"),
     "80:37:73": ("Tenda", "home-router"),
-    "50:3E:AA": ("Mercury (水星)", "home-router"),
+    "50:3E:AA": ("TP-Link", "home-router"),
     "CC:34:29": ("FAST (迅捷)", "home-router"),
-    "F0:9F:C2": ("Ubiquiti", "home-router"),
-    "80:2A:A8": ("Ubiquiti", "home-router"),
-    "74:83:C2": ("Ubiquiti", "home-router"),
-    "04:18:D6": ("Ubiquiti", "home-router"),
 
     # ---------- Enterprise networking ----------
     "00:1B:54": ("Cisco", "enterprise"),
@@ -72,6 +68,10 @@ _OUI_TABLE: dict[str, tuple[str, str]] = {
     "08:5B:0E": ("Fortinet", "enterprise"),
     "00:1B:17": ("Palo Alto Networks", "enterprise"),
     "00:16:41": ("Extreme Networks", "enterprise"),
+    "F0:9F:C2": ("Ubiquiti", "enterprise"),
+    "80:2A:A8": ("Ubiquiti", "enterprise"),
+    "74:83:C2": ("Ubiquiti", "enterprise"),
+    "04:18:D6": ("Ubiquiti", "enterprise"),
 
     # ---------- Virtual-machine NICs ----------
     "00:50:56": ("VMware", "virtual-machine"),
@@ -92,8 +92,6 @@ _OUI_TABLE: dict[str, tuple[str, str]] = {
     "00:23:89": ("Huawei (家宽 CPE)", "carrier"),
     "00:18:82": ("Huawei (家宽 CPE)", "carrier"),
     "00:E0:FC": ("Huawei (家宽 CPE)", "carrier"),
-    "00:1A:6B": ("Comcast / Arris", "carrier"),
-    "00:23:50": ("Verizon Fios", "carrier"),
 
     # ---------- Consumer endpoints (phones / laptops) ----------
     "A4:5E:60": ("Apple", "consumer"),
