@@ -276,6 +276,32 @@ class CrossVerifyTests(unittest.TestCase):
         self.assertIn("交叉验证", md)
         self.assertIn("ping0.cc/ip/8.8.8.8", md)
 
+    def test_en_render_contains_no_leftover_chinese_phrases(self):
+        # Reviewer finding #4: _ipv6_hint / _public_ip_hint used to hardcode
+        # Chinese phrases. render_markdown(lang="en") must not leak them.
+        report = DiagnosticReport(
+            local={
+                "ipv6": CheckResult(status="ok", value="2408:843e::1", source="socket"),
+                "proxy_envs": CheckResult(
+                    status="ok",
+                    value={"HTTPS_PROXY": "http://127.0.0.1:7890"},
+                    source="env",
+                ),
+            },
+            public_network=CheckResult(status="ok", value={"ip": "8.8.8.8"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            metadata={"platform": "Darwin", "python": "3.11"},
+        )
+        md = render_markdown(report, lang="en")
+        for forbidden in (
+            "IPv4 走代理但 IPv6 可能裸奔",
+            "防裸奔",
+            "已使用代理",
+            "未使用代理",
+        ):
+            self.assertNotIn(forbidden, md, f"{forbidden} leaked into lang=en output")
+
     def test_table_render_includes_cross_verify_section(self):
         report = DiagnosticReport(
             local={},

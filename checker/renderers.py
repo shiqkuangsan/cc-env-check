@@ -259,17 +259,24 @@ def _ipv6_hint(ipv6_result: CheckResult, proxy_envs: dict, labels: dict | None =
         cat_label_key = f"ipv6_cat_{category.replace('-', '_')}"
         cat_label = labels.get(cat_label_key, category)
         if proxy_envs:
-            return _tag(f"{cat_label}  IPv4 走代理但 IPv6 可能裸奔")
+            leak_msg = labels.get("phrase_ipv6_leak_risk", "IPv4 proxied, IPv6 may leak")
+            return _tag(f"{cat_label}  {leak_msg}")
         return _tag(cat_label)
-    return _tag("防裸奔")
+    return _tag(labels.get("phrase_ipv6_leak_guard", "blocks IPv6 leak"))
 
 
-def _public_ip_hint(proxy_checked: bool, proxy_envs: dict, system_proxy: CheckResult | None) -> str:
+def _public_ip_hint(
+    proxy_checked: bool,
+    proxy_envs: dict,
+    system_proxy: CheckResult | None,
+    labels: dict | None = None,
+) -> str:
     if not proxy_checked:
         return ""
+    labels = labels or {}
     if proxy_envs or (system_proxy and system_proxy.status == "ok" and system_proxy.value and system_proxy.value.get("enabled")):
-        return _tag("已使用代理")
-    return _tag("未使用代理")
+        return _tag(labels.get("phrase_proxy_used", "proxy in use"))
+    return _tag(labels.get("phrase_proxy_unused", "no proxy"))
 
 
 def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, str]]:
@@ -326,7 +333,7 @@ def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, s
     public_result = report.public_network
     if public_result.status == "ok":
         value = public_result.value or {}
-        proxy_hint = _public_ip_hint(proxy_checked, proxy_envs_value, report.system_proxy)
+        proxy_hint = _public_ip_hint(proxy_checked, proxy_envs_value, report.system_proxy, L)
         ip_line = value.get("ip", "-")
         if proxy_hint:
             ip_line += "  " + proxy_hint
