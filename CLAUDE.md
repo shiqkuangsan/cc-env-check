@@ -27,6 +27,15 @@ python3 -m unittest discover -s tests -v
 
 No third-party test framework — standard `unittest` only. Tests live in `tests/` (not `checker/`).
 
+## Pre-merge verification (purity / residential-detection changes)
+
+When a change touches `checker/analyzer.py` (especially `compute_purity` or `analyze`), `CHECK_DEPENDENCIES["purity"]` in `cli.py`, any collector feeding purity (tun_mode / default_route / dns_pollution / cf_trace / network_info / ...), or any lookup table (`FAKE_IP_NETWORKS`, `WELL_KNOWN_PUBLIC_DNS`, `checker/oui.py`), you MUST run both before merging:
+
+1. `python3 -m unittest discover -s tests` — full suite, must pass
+2. `python3 -m checker --check purity --yes --json` — inspect live output end-to-end; confirm the `purity_verdict` / `findings` / `summary` match expectation for the current env (e.g. TUN intercepting → `likely-proxy`, clean ISP → `likely-isp-native`)
+
+Mocked unit tests don't catch `CHECK_DEPENDENCIES` drift — if a required collector isn't scheduled under `--check purity`, the new signal becomes dead code in the real orchestration path even though tests pass. Past incident: FR-005 review (see `todos/lessons.md`) caught `tun-mode / dns-pollution / system-locale` missing from the purity closure, which silently neutered the `likely-proxy` verdict for `--check purity` users.
+
 ## Architecture
 
 - `checker/cli.py` — entry, orchestrator; parallelizes collectors/providers via `concurrent.futures`
