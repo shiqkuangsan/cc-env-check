@@ -275,6 +275,37 @@ PUBLIC_NETWORK_PROVIDERS: tuple[tuple[str, str, Callable[[dict], dict[str, str]]
     ("ipwho.is", "https://ipwho.is/", _parse_ipwhois),
 )
 
+_MAX_PUBLIC_FIELD_LEN = 200
+
+
+def _sanitize_text_field(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    cleaned = "".join(ch for ch in text if ch == " " or (ch.isprintable() and ord(ch) >= 0x20))
+    cleaned = cleaned.strip()
+    if len(cleaned) > _MAX_PUBLIC_FIELD_LEN:
+        cleaned = cleaned[:_MAX_PUBLIC_FIELD_LEN]
+    return cleaned
+
+
+def _sanitize_public_info(value: dict) -> dict:
+    ip_raw = (value.get("ip") or "").strip()
+    try:
+        ip_canonical = str(ipaddress.ip_address(ip_raw))
+    except ValueError as exc:
+        raise ValueError(f"provider returned invalid public IP: {ip_raw!r}") from exc
+    return {
+        "ip": ip_canonical,
+        "country": _sanitize_text_field(value.get("country")),
+        "country_code": _sanitize_text_field(value.get("country_code")).upper(),
+        "region": _sanitize_text_field(value.get("region")),
+        "city": _sanitize_text_field(value.get("city")),
+        "isp": _sanitize_text_field(value.get("isp")),
+        "org": _sanitize_text_field(value.get("org")),
+        "timezone": _sanitize_text_field(value.get("timezone")),
+    }
+
 
 def fetch_public_network_info(session=None) -> CheckResult:
     client = session or URLJSONClient()
@@ -286,7 +317,8 @@ def fetch_public_network_info(session=None) -> CheckResult:
             value = parser(payload)
             if not value.get("ip"):
                 raise ValueError("provider returned no public IP")
-            return CheckResult(status="ok", value=value, source=name)
+            sanitized = _sanitize_public_info(value)
+            return CheckResult(status="ok", value=sanitized, source=name)
         except Exception as exc:  # noqa: BLE001
             attempts[name] = str(exc)
 
@@ -309,7 +341,8 @@ def fetch_public_ip_family(family: int, session=None) -> CheckResult:
             value = parser(payload)
             if not value.get("ip"):
                 raise ValueError("no IP in payload")
-            return CheckResult(status="ok", source=name, value=value)
+            sanitized = _sanitize_public_info(value)
+            return CheckResult(status="ok", source=name, value=sanitized)
         except Exception as exc:  # noqa: BLE001
             attempts[name] = str(exc)
 
@@ -377,7 +410,11 @@ def fetch_proxy_effective(proxied_ip: str | None, session_direct=None) -> CheckR
             details={"attempts": attempts},
         )
 
-    direct_ip = direct.get("ip", "")
+    direct_ip_raw = direct.get("ip", "")
+    try:
+        direct_ip = str(ipaddress.ip_address(direct_ip_raw.strip()))
+    except (ValueError, AttributeError):
+        direct_ip = ""
     value = {"direct_ip": direct_ip, "proxied_ip": proxied_ip or ""}
 
     if not proxied_ip or not direct_ip:

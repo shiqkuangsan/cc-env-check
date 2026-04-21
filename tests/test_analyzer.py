@@ -698,6 +698,14 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(result["dominant"], "isp-or-custom")
         self.assertEqual(result["categories"]["75.75.75.75"], "isp-or-custom")
 
+    def test_classify_dns_servers_ipv6_uncompressed_matches_well_known(self):
+        # Reviewer finding #4 (Codex): _classify_dns_ip was comparing the
+        # raw input string against WELL_KNOWN_PUBLIC_DNS; an uncompressed
+        # representation of the same Cloudflare resolver used to fall
+        # through to "isp-or-custom".
+        result = classify_dns_servers(["2606:4700:4700:0:0:0:0:1111"])
+        self.assertEqual(result["dominant"], "public-resolver")
+
     def test_classify_ipv6_gua_native(self):
         self.assertEqual(classify_ipv6("2408:8656::1"), "gua-native")
         self.assertEqual(classify_ipv6("2a00:1450:4001::100a"), "gua-native")

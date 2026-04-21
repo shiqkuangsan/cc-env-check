@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import json
 import os
 import sys
@@ -21,11 +22,15 @@ def _public_ip_of(report: DiagnosticReport) -> str:
 def cross_verify_urls(ip: str) -> dict[str, str]:
     if not ip:
         return {}
+    try:
+        canonical = str(ipaddress.ip_address(ip.strip()))
+    except (ValueError, AttributeError):
+        return {}
     return {
-        "ping0": f"https://ping0.cc/ip/{ip}",
-        "ippure": f"https://ippure.com/{ip}",
-        "scamalytics": f"https://scamalytics.com/ip/{ip}",
-        "ipinfo": f"https://ipinfo.io/{ip}",
+        "ping0": f"https://ping0.cc/ip/{canonical}",
+        "ippure": f"https://ippure.com/{canonical}",
+        "scamalytics": f"https://scamalytics.com/ip/{canonical}",
+        "ipinfo": f"https://ipinfo.io/{canonical}",
     }
 
 

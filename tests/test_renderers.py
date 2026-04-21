@@ -253,6 +253,21 @@ class CrossVerifyTests(unittest.TestCase):
     def test_empty_ip_returns_empty(self):
         self.assertEqual(cross_verify_urls(""), {})
 
+    def test_invalid_ip_returns_empty(self):
+        # Reviewer finding #1 (Codex): raw provider fields were spliced into
+        # URL paths without validation — a contaminated IP string like
+        # "1.2.3.4\r\nHost: evil" would flow through. Validate via ipaddress.
+        self.assertEqual(cross_verify_urls("not-an-ip"), {})
+        self.assertEqual(cross_verify_urls("1.2.3.4\nHost: evil.com"), {})
+        self.assertEqual(cross_verify_urls("1.2.3.4 foo"), {})
+
+    def test_ipv6_is_canonicalized_in_urls(self):
+        # Provider may return uncompressed IPv6; url path must be canonical.
+        urls = cross_verify_urls("2606:4700:4700:0:0:0:0:1111")
+        self.assertTrue(urls)
+        self.assertIn("2606:4700:4700::1111", urls["ping0"])
+        self.assertNotIn("0:0:0:0:0", urls["ping0"])
+
     def test_json_payload_includes_cross_verify(self):
         report = DiagnosticReport(
             local={},

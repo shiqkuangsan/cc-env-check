@@ -1,6 +1,6 @@
 import unittest
 
-from checker.providers import fetch_public_network_info
+from checker.providers import fetch_public_network_info, _sanitize_public_info
 
 
 class FakeResponse:
@@ -55,3 +55,63 @@ class ProviderTests(unittest.TestCase):
                 "https://ipwho.is/",
             ],
         )
+
+    def test_public_network_rejects_invalid_provider_ip(self):
+        # Reviewer finding #1 (Codex): fetch_public_network_info must refuse
+        # to surface a CheckResult built around a bogus IP returned by a
+        # provider (prevents that raw string from reaching cross_verify URLs).
+        session = FakeSession(
+            [
+                FakeResponse({"ip": "203.0.113.10\nHost: evil", "country": "x"}),
+                RuntimeError("secondary down"),
+            ]
+        )
+        result = fetch_public_network_info(session=session)
+        self.assertEqual(result.status, "error")
+        # Error message must mention the invalid ip attempt
+        self.assertIn("invalid public IP", (result.error or "").lower() + result.error)
+
+    def test_public_network_sanitizes_text_fields(self):
+        # Control chars (NUL, CR, LF) in free-text fields must be stripped
+        # and fields truncated to a safe max length.
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "ip": "203.0.113.10",
+                        "country_name": "United\x00States\r\nInjected",
+                        "country": "us",
+                        "region": "CA",
+                        "city": "SF",
+                        "org": "Example Org\t\n",
+                        "timezone": "America/Los_Angeles",
+                    }
+                )
+            ]
+        )
+        result = fetch_public_network_info(session=session)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["country"], "UnitedStatesInjected")
+        self.assertEqual(result.value["org"], "Example Org")
+        self.assertEqual(result.value["country_code"], "US")
+
+
+class SanitizePublicInfoTests(unittest.TestCase):
+    def test_canonicalizes_ip_and_strips_control_chars(self):
+        sanitized = _sanitize_public_info({
+            "ip": "2606:4700:4700:0:0:0:0:1111",
+            "country": "Foo\x00Bar",
+        })
+        self.assertEqual(sanitized["ip"], "2606:4700:4700::1111")
+        self.assertEqual(sanitized["country"], "FooBar")
+
+    def test_invalid_ip_raises(self):
+        with self.assertRaises(ValueError):
+            _sanitize_public_info({"ip": "not-an-ip"})
+
+    def test_text_field_length_capped(self):
+        sanitized = _sanitize_public_info({
+            "ip": "1.2.3.4",
+            "isp": "a" * 500,
+        })
+        self.assertLessEqual(len(sanitized["isp"]), 200)

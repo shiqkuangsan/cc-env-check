@@ -162,7 +162,7 @@ def _classify_dns_ip(ip: str) -> str:
         addr = ipaddress.ip_address(value)
     except ValueError:
         return "unknown"
-    if value in WELL_KNOWN_PUBLIC_DNS:
+    if str(addr) in WELL_KNOWN_PUBLIC_DNS:
         return "public-resolver"
     if addr.is_loopback or str(addr) in {"0.0.0.0", "::"}:
         return "local-stub"
