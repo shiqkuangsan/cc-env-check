@@ -2,7 +2,7 @@ import importlib
 import unittest
 from unittest.mock import patch
 
-from checker.cli import apply_contextual_interpretation, build_report, calculate_exit_code, main
+from checker.cli import _expand_checks, apply_contextual_interpretation, build_report, calculate_exit_code, main
 from checker.models import CheckResult, DiagnosticReport
 
 
@@ -268,3 +268,17 @@ class CLITests(unittest.TestCase):
 
         self.assertEqual(report.proxy_effective.status, "warning")
         self.assertEqual(report.proxy_effective.details["reason"], "tun_intercept")
+
+    def test_expand_purity_pulls_in_proxy_signal_deps(self):
+        selected = _expand_checks("purity")
+        # new residential/native signals must be scheduled when --check purity
+        for item in (
+            "tun-mode",
+            "default-route",
+            "dns-pollution",
+            "dns",
+            "system-locale",
+            "cf-trace",
+            "public",
+        ):
+            self.assertIn(item, selected, f"{item} should be in purity dep closure")

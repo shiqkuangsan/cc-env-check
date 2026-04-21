@@ -101,6 +101,11 @@ CHECK_DEPENDENCIES = {
         "rir",
         "routing-status",
         "rpki",
+        "dns",
+        "dns-pollution",
+        "default-route",
+        "tun-mode",
+        "system-locale",
     },
 }
 
