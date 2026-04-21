@@ -76,6 +76,157 @@ def _isp_of(result: CheckResult | None) -> str:
     return (result.value.get("isp") or "").strip()
 
 
+MTU_FINGERPRINTS: dict[int, str] = {
+    1500: "Ethernet",
+    1492: "PPPoE",
+    1480: "GRE / 6in4",
+    1476: "6to4",
+    1472: "PPTP",
+    1436: "OpenVPN TAP",
+    1420: "WireGuard",
+    1406: "WireGuard (v6)",
+    1400: "IKEv2",
+    1380: "IPsec",
+    1280: "IPv6 min MTU",
+}
+
+
+def classify_mtu(mtu: int | None) -> str:
+    if mtu is None:
+        return ""
+    return MTU_FINGERPRINTS.get(int(mtu), "")
+
+
+_IPV6_TEREDO = ipaddress.ip_network("2001::/32")
+_IPV6_6TO4 = ipaddress.ip_network("2002::/16")
+_IPV6_DOC = ipaddress.ip_network("2001:db8::/32")
+_IPV6_GUA = ipaddress.ip_network("2000::/3")
+
+
+def classify_ipv6(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return "none"
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return "invalid"
+    if addr.version != 6:
+        return "not-ipv6"
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "link-local"
+    if addr in _IPV6_DOC:
+        return "documentation"
+    if addr in _IPV6_TEREDO:
+        return "teredo"
+    if addr in _IPV6_6TO4:
+        return "6to4"
+    if addr.is_private:
+        return "ula"
+    if addr in _IPV6_GUA:
+        return "gua-native"
+    return "unknown"
+
+
+FAKE_IP_NETWORKS = (
+    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 benchmarking; Clash / mihomo fake-ip default
+    ipaddress.ip_network("28.0.0.0/8"),      # some mihomo / Surge fake-ip variants
+    ipaddress.ip_network("240.0.0.0/4"),     # class E reserved; some clients abuse it
+)
+
+
+WELL_KNOWN_PUBLIC_DNS = frozenset({
+    "1.1.1.1", "1.0.0.1",                           # Cloudflare
+    "8.8.8.8", "8.8.4.4",                           # Google
+    "9.9.9.9", "149.112.112.112",                   # Quad9
+    "208.67.222.222", "208.67.220.220",             # OpenDNS
+    "223.5.5.5", "223.6.6.6",                       # AliDNS
+    "114.114.114.114", "114.114.115.115",           # 114DNS
+    "180.76.76.76",                                 # BaiduDNS
+    "119.29.29.29", "182.254.116.116",              # DNSPod
+    "94.140.14.14", "94.140.15.15",                 # AdGuard
+    "76.76.19.19", "76.223.122.150",                # Control D / NextDNS
+    "4.2.2.1", "4.2.2.2",                           # Level3
+    "2606:4700:4700::1111", "2606:4700:4700::1001", # Cloudflare v6
+    "2001:4860:4860::8888", "2001:4860:4860::8844", # Google v6
+    "2620:fe::fe", "2620:fe::9",                    # Quad9 v6
+    "2400:3200::1", "2400:3200:baba::1",            # AliDNS v6
+})
+
+
+def _classify_dns_ip(ip: str) -> str:
+    value = (ip or "").strip()
+    if not value:
+        return "unknown"
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return "unknown"
+    if value in WELL_KNOWN_PUBLIC_DNS:
+        return "public-resolver"
+    if addr.is_loopback or str(addr) in {"0.0.0.0", "::"}:
+        return "local-stub"
+    if addr.is_link_local:
+        return "link-local"
+    if addr.version == 4 and any(addr in net for net in FAKE_IP_NETWORKS):
+        return "fake-ip"
+    if addr.is_private:
+        return "local-gateway"
+    return "isp-or-custom"
+
+
+def classify_dns_servers(servers: list[str]) -> dict[str, object]:
+    servers = [str(s) for s in (servers or [])]
+    categories = {ip: _classify_dns_ip(ip) for ip in servers}
+    cats = set(categories.values())
+    if not cats:
+        dominant = "unknown"
+    elif len(cats) == 1:
+        dominant = next(iter(cats))
+    elif "fake-ip" in cats:
+        dominant = "fake-ip"
+    elif "local-stub" in cats:
+        dominant = "local-stub"
+    else:
+        dominant = "mixed"
+    return {"servers": servers, "categories": categories, "dominant": dominant}
+
+
+def _is_fake_ip(value: str) -> bool:
+    value = (value or "").strip()
+    if not value:
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if addr.version != 4:
+        return False
+    return any(addr in net for net in FAKE_IP_NETWORKS)
+
+
+def _collect_fake_ip_hits(report: DiagnosticReport) -> dict[str, list[str]]:
+    """Return {source_label: [ip, ...]} for each context where fake-ip IPs appear."""
+    hits: dict[str, list[str]] = {}
+
+    dns_pollution = report.dns_pollution
+    if dns_pollution and isinstance(dns_pollution.value, dict):
+        local_records = dns_pollution.value.get("local") or []
+        fakes = [ip for ip in local_records if _is_fake_ip(ip)]
+        if fakes:
+            hits["dns_pollution.local"] = fakes
+
+    dns_servers = report.local.get("dns_servers") if report.local else None
+    if dns_servers and dns_servers.status == "ok" and isinstance(dns_servers.value, list):
+        fakes = [ip for ip in dns_servers.value if _is_fake_ip(ip)]
+        if fakes:
+            hits["dns_servers"] = fakes
+
+    return hits
+
+
 def _append(findings: list[Finding], severity: str, title: str, advice: str, related: list[str]) -> None:
     findings.append(Finding(severity=severity, title=title, advice=advice, related=related))
 
@@ -379,6 +530,85 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 ["cf_trace", "public_network"],
             )
 
+    if cf_trace and cf_trace.status == "ok" and isinstance(cf_trace.value, dict):
+        cf_warp = (cf_trace.value.get("warp") or "").strip().lower()
+        cf_gateway = (cf_trace.value.get("gateway") or "").strip().lower()
+        if cf_warp in {"on", "plus"} or cf_gateway == "on":
+            labels = []
+            if cf_warp == "on":
+                labels.append("WARP")
+            elif cf_warp == "plus":
+                labels.append("WARP+")
+            if cf_gateway == "on":
+                labels.append("Zero Trust")
+            _append(
+                findings,
+                "warning",
+                f"出口流量经 Cloudflare {'/'.join(labels)}，非住宅直连",
+                "Cloudflare 视角显示你的流量正通过 WARP / Zero Trust；出口 IP 属于 Cloudflare，不是真实家宽 ISP",
+                ["cf_trace"],
+            )
+
+    fake_ip_hits = _collect_fake_ip_hits(report)
+    if fake_ip_hits:
+        sample_ips: list[str] = []
+        for ips in fake_ip_hits.values():
+            sample_ips.extend(ips)
+        sample_ips = sorted(set(sample_ips))[:4]
+        related_fields = []
+        if "dns_pollution.local" in fake_ip_hits:
+            related_fields.append("dns_pollution")
+        if "dns_servers" in fake_ip_hits:
+            related_fields.append("dns_servers")
+        _append(
+            findings,
+            "warning",
+            f"检测到 fake-ip 网段地址（{', '.join(sample_ips)}）",
+            "Clash / mihomo / Surge 等代理软件在 TUN 模式下常用 198.18/15 或 28.0.0.0/8 作为假 IP；说明流量被代理客户端接管",
+            related_fields or ["dns_pollution"],
+        )
+
+    locale_obj = report.system_locale
+    if (
+        locale_obj
+        and locale_obj.status == "ok"
+        and isinstance(locale_obj.value, dict)
+        and report.public_network
+        and report.public_network.status == "ok"
+        and isinstance(report.public_network.value, dict)
+    ):
+        locale_region = (locale_obj.value.get("region") or "").strip().upper()
+        pub_cc = (
+            report.public_network.value.get("country_code")
+            or report.public_network.value.get("country")
+            or ""
+        ).strip().upper()
+        if locale_region and pub_cc and len(locale_region) == 2 and len(pub_cc) == 2 and locale_region != pub_cc:
+            _append(
+                findings,
+                "info",
+                f"系统语言地区({locale_region}) 与公网出口({pub_cc}) 不一致",
+                "常见于出海代理或差旅场景；若追求住宅/原生 IP，建议选择与系统语言一致地区的节点",
+                ["system_locale", "public_network"],
+            )
+
+    tun_mode_obj = report.tun_mode
+    if (
+        tun_mode_obj
+        and tun_mode_obj.status == "ok"
+        and isinstance(tun_mode_obj.value, dict)
+        and tun_mode_obj.value.get("mode") == "intercepting"
+    ):
+        route_iface = tun_mode_obj.value.get("route_interface") or ""
+        suffix = f"（出接口 {route_iface}）" if route_iface else ""
+        _append(
+            findings,
+            "warning",
+            f"系统默认路由已被 TUN 接管{suffix}",
+            "当前所有流量走 TUN 代理出口，公网 IP 属于代理提供方而非本地 ISP；若需住宅/原生 IP 请关闭 TUN",
+            ["tun_mode", "default_route"],
+        )
+
     system_proxy = report.system_proxy
     if (
         system_proxy
@@ -481,10 +711,23 @@ def compute_purity(report: DiagnosticReport, findings: Iterable[Finding]) -> tup
     abuse_bad = bool(abuse and abuse.status == "error")
     rpki_bad = bool(report.rpki and report.rpki.status == "error")
 
+    cf_value = report.cf_trace.value if report.cf_trace and isinstance(report.cf_trace.value, dict) else {}
+    cf_warp = (cf_value.get("warp") or "").strip().lower()
+    cf_gateway = (cf_value.get("gateway") or "").strip().lower()
+    cf_proxy_on = cf_warp in {"on", "plus"} or cf_gateway == "on"
+
+    tun_value = report.tun_mode.value if report.tun_mode and isinstance(report.tun_mode.value, dict) else {}
+    tun_mode_str = (tun_value.get("mode") or "").strip().lower()
+    tun_intercepting = tun_mode_str == "intercepting"
+
+    fake_ip_present = bool(_collect_fake_ip_hits(report))
+
     if blocked:
         return "blocked", confidence
     if risk_score >= 70 or abuse_bad or rpki_bad or not bgp_consistent:
         return "high-risk", confidence
+    if cf_proxy_on or tun_intercepting or fake_ip_present:
+        return "likely-proxy", confidence if confidence != "low" else "medium"
     if asn_kind in {"hosting", "datacenter"}:
         return "likely-datacenter", confidence
     if confidence == "low":
@@ -532,6 +775,8 @@ def compute_summary(
         if purity_confidence == "low":
             return "⚠️ Purity 关键信号不足，当前结论不确定"
         return "⚠️ Purity 判定不明确（出口环境处于灰区，ASN 类别或风险分未落入明确区间）"
+    if purity_verdict == "likely-proxy" and not critical and not errors:
+        return "⚠️ 出口流量经代理（Cloudflare WARP / Zero Trust / TUN），非住宅/原生 IP"
     if critical:
         return f"❌ 发现 {len(critical)} 项严重问题，建议优先处理"
     if errors:

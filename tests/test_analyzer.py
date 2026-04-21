@@ -1,6 +1,13 @@
 import unittest
 
-from checker.analyzer import analyze, compute_purity, compute_summary
+from checker.analyzer import (
+    analyze,
+    classify_dns_servers,
+    classify_ipv6,
+    classify_mtu,
+    compute_purity,
+    compute_summary,
+)
 from checker.models import CheckResult, DiagnosticReport
 
 
@@ -459,3 +466,300 @@ class AnalyzerTests(unittest.TestCase):
             purity_confidence="low",
         )
         self.assertIn("关键信号不足", summary)
+
+    def test_compute_purity_likely_proxy_when_cf_warp_on(self):
+        report = _base(
+            asn_type=CheckResult(
+                status="ok",
+                source="ipwho.is",
+                value={"type": "isp", "isp": "Example Telecom"},
+            ),
+            spamhaus_drop=CheckResult(
+                status="ok", source="spamhaus", value={"hits": [], "ip": "1.2.3.4"}
+            ),
+            network_info=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"prefix": "1.2.3.0/24", "asns": ["12345"]},
+            ),
+            routing_status=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"announced": True, "origins": ["12345"], "visibility": {"v4_seen": 100, "v4_total": 100}},
+            ),
+            rpki=CheckResult(status="ok", source="RIPEstat", value={"status": "valid"}),
+            cf_trace=CheckResult(
+                status="ok",
+                source="cloudflare",
+                value={"ip": "1.2.3.4", "loc": "US", "warp": "on", "gateway": "off"},
+            ),
+        )
+        verdict, _confidence = compute_purity(report, [])
+        self.assertEqual(verdict, "likely-proxy")
+
+    def test_compute_purity_likely_proxy_when_cf_gateway_on(self):
+        report = _base(
+            asn_type=CheckResult(
+                status="ok",
+                source="ipwho.is",
+                value={"type": "isp", "isp": "Example Telecom"},
+            ),
+            spamhaus_drop=CheckResult(
+                status="ok", source="spamhaus", value={"hits": [], "ip": "1.2.3.4"}
+            ),
+            network_info=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"prefix": "1.2.3.0/24", "asns": ["12345"]},
+            ),
+            routing_status=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"announced": True, "origins": ["12345"], "visibility": {"v4_seen": 100, "v4_total": 100}},
+            ),
+            rpki=CheckResult(status="ok", source="RIPEstat", value={"status": "valid"}),
+            cf_trace=CheckResult(
+                status="ok",
+                source="cloudflare",
+                value={"ip": "1.2.3.4", "loc": "US", "warp": "off", "gateway": "on"},
+            ),
+        )
+        verdict, _confidence = compute_purity(report, [])
+        self.assertEqual(verdict, "likely-proxy")
+
+    def test_compute_purity_likely_proxy_when_tun_intercepting(self):
+        report = _base(
+            asn_type=CheckResult(
+                status="ok",
+                source="ipwho.is",
+                value={"type": "isp", "isp": "Example Telecom"},
+            ),
+            spamhaus_drop=CheckResult(
+                status="ok", source="spamhaus", value={"hits": [], "ip": "1.2.3.4"}
+            ),
+            network_info=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"prefix": "1.2.3.0/24", "asns": ["12345"]},
+            ),
+            routing_status=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"announced": True, "origins": ["12345"], "visibility": {"v4_seen": 100, "v4_total": 100}},
+            ),
+            rpki=CheckResult(status="ok", source="RIPEstat", value={"status": "valid"}),
+            tun_mode=CheckResult(
+                status="ok",
+                source="ifconfig+route",
+                value={"mode": "intercepting", "detected": True, "interfaces": ["utun5"], "route_interface": "utun5"},
+            ),
+        )
+        verdict, _confidence = compute_purity(report, [])
+        self.assertEqual(verdict, "likely-proxy")
+
+    def test_analyze_adds_warning_for_cf_warp_on(self):
+        report = _base(
+            cf_trace=CheckResult(
+                status="ok",
+                source="cloudflare",
+                value={"ip": "1.2.3.4", "loc": "US", "warp": "on", "gateway": "off"},
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "Cloudflare" in f.title and "WARP" in f.title]
+        self.assertTrue(matches, "expected a warning finding for cf_warp=on")
+        self.assertEqual(matches[0].severity, "warning")
+
+    def test_analyze_adds_warning_for_tun_intercepting(self):
+        report = _base(
+            tun_mode=CheckResult(
+                status="ok",
+                source="ifconfig+route",
+                value={"mode": "intercepting", "detected": True, "interfaces": ["utun5"], "route_interface": "utun5"},
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "TUN 接管" in f.title]
+        self.assertTrue(matches, "expected TUN-intercepting warning finding")
+        self.assertEqual(matches[0].severity, "warning")
+
+    def test_compute_summary_surfaces_likely_proxy(self):
+        report = _base()
+        summary = compute_summary(
+            report,
+            [],
+            purity_verdict="likely-proxy",
+            purity_confidence="high",
+        )
+        self.assertIn("代理", summary)
+        self.assertIn("⚠️", summary)
+
+    def test_analyze_emits_fake_ip_warning_from_dns_pollution(self):
+        report = _base(
+            dns_pollution=CheckResult(
+                status="warning",
+                source="dns-pollution",
+                value={
+                    "hostname": "api.anthropic.com",
+                    "local": ["198.18.0.9", "198.18.0.10"],
+                    "remote": ["160.79.104.10"],
+                },
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "fake-ip" in f.title]
+        self.assertTrue(matches, "fake-ip warning should fire when DNS resolves into 198.18/15")
+        self.assertEqual(matches[0].severity, "warning")
+
+    def test_analyze_emits_fake_ip_warning_from_dns_servers(self):
+        report = _base(
+            local={
+                "dns_servers": CheckResult(
+                    status="ok", source="scutil", value=["198.18.0.1", "8.8.8.8"]
+                ),
+            },
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "fake-ip" in f.title]
+        self.assertTrue(matches)
+
+    def test_compute_purity_likely_proxy_when_fake_ip_detected(self):
+        report = _base(
+            asn_type=CheckResult(
+                status="ok",
+                source="ipwho.is",
+                value={"type": "isp", "isp": "Example Telecom"},
+            ),
+            spamhaus_drop=CheckResult(
+                status="ok", source="spamhaus", value={"hits": [], "ip": "1.2.3.4"}
+            ),
+            network_info=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"prefix": "1.2.3.0/24", "asns": ["12345"]},
+            ),
+            routing_status=CheckResult(
+                status="ok",
+                source="RIPEstat",
+                value={"announced": True, "origins": ["12345"], "visibility": {"v4_seen": 100, "v4_total": 100}},
+            ),
+            rpki=CheckResult(status="ok", source="RIPEstat", value={"status": "valid"}),
+            dns_pollution=CheckResult(
+                status="warning",
+                source="dns-pollution",
+                value={
+                    "hostname": "api.anthropic.com",
+                    "local": ["198.18.0.5"],
+                    "remote": ["160.79.104.10"],
+                },
+            ),
+        )
+        verdict, _confidence = compute_purity(report, [])
+        self.assertEqual(verdict, "likely-proxy")
+
+    def test_classify_dns_servers_all_private_returns_local_gateway(self):
+        result = classify_dns_servers(["192.168.1.1"])
+        self.assertEqual(result["dominant"], "local-gateway")
+
+    def test_classify_dns_servers_public_resolver_wellknown(self):
+        result = classify_dns_servers(["8.8.8.8", "1.1.1.1"])
+        self.assertEqual(result["dominant"], "public-resolver")
+
+    def test_classify_dns_servers_loopback_is_local_stub(self):
+        result = classify_dns_servers(["127.0.0.1"])
+        self.assertEqual(result["dominant"], "local-stub")
+
+    def test_classify_dns_servers_fake_ip_wins_mixed(self):
+        result = classify_dns_servers(["192.168.1.1", "198.18.0.5"])
+        self.assertEqual(result["dominant"], "fake-ip")
+
+    def test_classify_dns_servers_unknown_public_is_isp_or_custom(self):
+        result = classify_dns_servers(["75.75.75.75"])
+        self.assertEqual(result["dominant"], "isp-or-custom")
+        self.assertEqual(result["categories"]["75.75.75.75"], "isp-or-custom")
+
+    def test_classify_ipv6_gua_native(self):
+        self.assertEqual(classify_ipv6("2408:8656::1"), "gua-native")
+        self.assertEqual(classify_ipv6("2a00:1450:4001::100a"), "gua-native")
+
+    def test_classify_ipv6_6to4(self):
+        self.assertEqual(classify_ipv6("2002:c0a8:0101::1"), "6to4")
+
+    def test_classify_ipv6_teredo(self):
+        self.assertEqual(classify_ipv6("2001:0:ffff::1"), "teredo")
+
+    def test_classify_ipv6_ula(self):
+        self.assertEqual(classify_ipv6("fd00::1"), "ula")
+
+    def test_classify_ipv6_link_local(self):
+        self.assertEqual(classify_ipv6("fe80::1"), "link-local")
+
+    def test_classify_ipv6_empty_and_invalid(self):
+        self.assertEqual(classify_ipv6(""), "none")
+        self.assertEqual(classify_ipv6("not-an-ip"), "invalid")
+
+    def test_classify_mtu_known_values(self):
+        self.assertEqual(classify_mtu(1500), "Ethernet")
+        self.assertEqual(classify_mtu(1492), "PPPoE")
+        self.assertEqual(classify_mtu(1420), "WireGuard")
+        self.assertEqual(classify_mtu(1380), "IPsec")
+        self.assertEqual(classify_mtu(1280), "IPv6 min MTU")
+
+    def test_classify_mtu_unknown_returns_empty(self):
+        self.assertEqual(classify_mtu(1234), "")
+        self.assertEqual(classify_mtu(None), "")
+
+    def test_classify_dns_servers_mixed_public_and_private(self):
+        result = classify_dns_servers(["192.168.1.1", "8.8.8.8"])
+        self.assertEqual(result["dominant"], "mixed")
+
+    def test_analyze_emits_info_for_locale_region_mismatch(self):
+        report = _base(
+            system_locale=CheckResult(
+                status="ok",
+                source="defaults",
+                value={"primary": "zh-Hans-CN", "language": "zh", "region": "CN", "languages": ["zh-Hans-CN"]},
+            ),
+            public_network=CheckResult(
+                status="ok",
+                value={"ip": "1.2.3.4", "country": "United States", "country_code": "US"},
+                source="ipapi.co",
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "系统语言" in f.title and "公网" in f.title]
+        self.assertTrue(matches)
+        self.assertEqual(matches[0].severity, "info")
+
+    def test_analyze_no_locale_finding_when_regions_match(self):
+        report = _base(
+            system_locale=CheckResult(
+                status="ok",
+                source="defaults",
+                value={"primary": "en-US", "language": "en", "region": "US", "languages": ["en-US"]},
+            ),
+            public_network=CheckResult(
+                status="ok",
+                value={"ip": "1.2.3.4", "country": "United States", "country_code": "US"},
+                source="ipapi.co",
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "系统语言" in f.title]
+        self.assertEqual(matches, [])
+
+    def test_analyze_ignores_non_fake_ip_addresses(self):
+        report = _base(
+            dns_pollution=CheckResult(
+                status="ok",
+                source="dns-pollution",
+                value={
+                    "hostname": "api.anthropic.com",
+                    "local": ["160.79.104.10"],
+                    "remote": ["160.79.104.10"],
+                },
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "fake-ip" in f.title]
+        self.assertEqual(matches, [])
