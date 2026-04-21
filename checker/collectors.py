@@ -519,33 +519,562 @@ def collect_system_proxy(platform_name: str | None = None, runner=None) -> Check
     )
 
 
-def collect_tun_mode(platform_name: str | None = None, runner=None) -> CheckResult:
+_TUN_NAME_PATTERNS = ("utun", "tun", "tap", "wg", "wireguard", "tailscale", "wintun")
+
+
+def _is_tun_interface_name(name: str) -> bool:
+    lowered = (name or "").lower()
+    if not lowered:
+        return False
+    for pattern in _TUN_NAME_PATTERNS:
+        if lowered.startswith(pattern):
+            return True
+    return False
+
+
+def _parse_bcp47(tag: str) -> tuple[str, str]:
+    value = (tag or "").strip().replace("_", "-")
+    if not value:
+        return "", ""
+    parts = [p for p in value.split("-") if p]
+    if not parts:
+        return "", ""
+    language = parts[0].lower()
+    region = ""
+    for part in parts[1:]:
+        if len(part) == 2 and part.isalpha():
+            region = part.upper()
+            break
+    return language, region
+
+
+def collect_system_locale(
+    platform_name: str | None = None,
+    runner=None,
+    env: dict[str, str] | None = None,
+) -> CheckResult:
     platform_name = platform_name or platform.system()
     runner = runner or subprocess.run
+    env = env if env is not None else dict(os.environ)
 
     if platform_name == "Darwin":
         try:
-            code, stdout, stderr = _run_command(runner, ["ifconfig", "-l"], timeout=3)
+            code, stdout, stderr = _run_command(
+                runner, ["defaults", "read", "-g", "AppleLanguages"], timeout=3
+            )
         except Exception as exc:
-            return CheckResult(status="warning", source="ifconfig", error=str(exc))
+            return CheckResult(status="warning", source="defaults", error=str(exc))
         if code != 0:
             return CheckResult(
                 status="warning",
-                source="ifconfig",
-                error=stderr.strip() or "ifconfig -l failed",
+                source="defaults",
+                error=stderr.strip() or "defaults read failed",
             )
-        interfaces = sorted(name for name in stdout.split() if name.startswith("utun"))
+        languages: list[str] = []
+        for raw in stdout.splitlines():
+            line = raw.strip().rstrip(",").strip()
+            if line.startswith('"') and line.endswith('"'):
+                languages.append(line.strip('"'))
+        if not languages:
+            return CheckResult(
+                status="warning",
+                source="defaults",
+                error="could not parse AppleLanguages",
+            )
+        primary = languages[0]
+        language, region = _parse_bcp47(primary)
         return CheckResult(
             status="ok",
-            source="ifconfig",
-            value={"detected": bool(interfaces), "interfaces": interfaces},
+            source="defaults",
+            value={
+                "languages": languages,
+                "primary": primary,
+                "language": language,
+                "region": region,
+            },
+        )
+
+    if platform_name == "Linux":
+        candidates = [env.get(k, "") for k in ("LC_ALL", "LC_CTYPE", "LANG")]
+        primary = next((c for c in candidates if c and c != "C" and c != "POSIX"), "")
+        if not primary:
+            return CheckResult(
+                status="warning",
+                source="env",
+                value={"languages": [], "primary": "", "language": "", "region": ""},
+                error="LANG/LC_ALL not set",
+            )
+        raw = primary.split(".", 1)[0]
+        language, region = _parse_bcp47(raw)
+        return CheckResult(
+            status="ok",
+            source="env",
+            value={
+                "languages": [primary],
+                "primary": primary,
+                "language": language,
+                "region": region,
+            },
+        )
+
+    if platform_name == "Windows":
+        try:
+            code, stdout, stderr = _run_command(
+                runner,
+                ["powershell", "-NoProfile", "-Command", "(Get-Culture).Name"],
+                timeout=5,
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="powershell", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                error=stderr.strip() or "Get-Culture failed",
+            )
+        primary = next((line.strip() for line in stdout.splitlines() if line.strip()), "")
+        if not primary:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                error="Get-Culture returned empty",
+            )
+        language, region = _parse_bcp47(primary)
+        return CheckResult(
+            status="ok",
+            source="powershell",
+            value={
+                "languages": [primary],
+                "primary": primary,
+                "language": language,
+                "region": region,
+            },
         )
 
     return CheckResult(
         status="warning",
         source=platform_name,
-        value={"detected": False, "interfaces": []},
-        error="tun detection not implemented for this platform",
+        value={"languages": [], "primary": "", "language": "", "region": ""},
+        error="system locale detection not implemented for this platform",
+    )
+
+
+def _fetch_interface_mtu(platform_name: str, runner, iface: str) -> int | None:
+    if not iface:
+        return None
+    try:
+        if platform_name == "Darwin":
+            code, stdout, _ = _run_command(runner, ["ifconfig", iface], timeout=3)
+            if code != 0:
+                return None
+            for raw in stdout.splitlines():
+                tokens = raw.split()
+                for idx, tok in enumerate(tokens):
+                    if tok.lower() == "mtu" and idx + 1 < len(tokens):
+                        try:
+                            return int(tokens[idx + 1])
+                        except (TypeError, ValueError):
+                            return None
+            return None
+        if platform_name == "Linux":
+            code, stdout, _ = _run_command(
+                runner, ["ip", "-o", "link", "show", "dev", iface], timeout=3
+            )
+            if code != 0:
+                return None
+            tokens = stdout.split()
+            for idx, tok in enumerate(tokens):
+                if tok == "mtu" and idx + 1 < len(tokens):
+                    try:
+                        return int(tokens[idx + 1])
+                    except (TypeError, ValueError):
+                        return None
+            return None
+        if platform_name == "Windows":
+            script = (
+                f"Get-NetIPInterface -InterfaceAlias '{iface}' -AddressFamily IPv4 "
+                "-ErrorAction SilentlyContinue | Select-Object -First 1 "
+                "-ExpandProperty NlMtu"
+            )
+            code, stdout, _ = _run_command(
+                runner, ["powershell", "-NoProfile", "-Command", script], timeout=8
+            )
+            if code != 0:
+                return None
+            for line in stdout.splitlines():
+                stripped = line.strip()
+                if stripped.isdigit():
+                    return int(stripped)
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def collect_default_route(
+    platform_name: str | None = None, runner=None
+) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+
+    if platform_name == "Darwin":
+        try:
+            code, stdout, stderr = _run_command(
+                runner, ["route", "-n", "get", "default"], timeout=3
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="route", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="route",
+                error=stderr.strip() or "route get default failed",
+            )
+        interface = ""
+        gateway = ""
+        for raw in stdout.splitlines():
+            line = raw.strip()
+            if not line or ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            key = key.strip().lower()
+            value = value.strip()
+            if key == "interface":
+                interface = value
+            elif key == "gateway":
+                gateway = value
+        if not interface:
+            return CheckResult(
+                status="warning",
+                source="route",
+                value={"interface": "", "gateway": gateway, "family": "inet"},
+                error="default route interface not found",
+            )
+        value = {"interface": interface, "gateway": gateway, "family": "inet"}
+        mtu = _fetch_interface_mtu(platform_name, runner, interface)
+        if mtu:
+            value["mtu"] = mtu
+        return CheckResult(status="ok", source="route", value=value)
+
+    if platform_name == "Linux":
+        try:
+            code, stdout, stderr = _run_command(
+                runner, ["ip", "-o", "-4", "route", "show", "default"], timeout=3
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="ip-route", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="ip-route",
+                error=stderr.strip() or "ip route show default failed",
+            )
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        if not lines:
+            return CheckResult(
+                status="warning",
+                source="ip-route",
+                value={"interface": "", "gateway": "", "family": "inet"},
+                error="no default route found",
+            )
+        interface = ""
+        gateway = ""
+        tokens = lines[0].split()
+        for idx, token in enumerate(tokens):
+            if token == "via" and idx + 1 < len(tokens):
+                gateway = tokens[idx + 1]
+            elif token == "dev" and idx + 1 < len(tokens):
+                interface = tokens[idx + 1]
+        if not interface:
+            return CheckResult(
+                status="warning",
+                source="ip-route",
+                value={"interface": "", "gateway": gateway, "family": "inet"},
+                error="default route interface not found",
+            )
+        value = {"interface": interface, "gateway": gateway, "family": "inet"}
+        mtu = _fetch_interface_mtu(platform_name, runner, interface)
+        if mtu:
+            value["mtu"] = mtu
+        return CheckResult(status="ok", source="ip-route", value=value)
+
+    if platform_name == "Windows":
+        script = (
+            "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue "
+            "| Sort-Object -Property RouteMetric "
+            "| Select-Object -First 1 InterfaceAlias,NextHop "
+            "| ForEach-Object { \"$($_.InterfaceAlias)|$($_.NextHop)\" }"
+        )
+        try:
+            code, stdout, stderr = _run_command(
+                runner, ["powershell", "-NoProfile", "-Command", script], timeout=8
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="powershell", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                error=stderr.strip() or "Get-NetRoute failed",
+            )
+        line = next(
+            (line.strip() for line in stdout.splitlines() if line.strip()), ""
+        )
+        if "|" not in line:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                value={"interface": "", "gateway": "", "family": "inet"},
+                error="default route not found",
+            )
+        iface, gateway = line.split("|", 1)
+        iface = iface.strip()
+        gateway = gateway.strip()
+        if not iface:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                value={"interface": "", "gateway": gateway, "family": "inet"},
+                error="default route interface not found",
+            )
+        value = {"interface": iface, "gateway": gateway, "family": "inet"}
+        mtu = _fetch_interface_mtu(platform_name, runner, iface)
+        if mtu:
+            value["mtu"] = mtu
+        return CheckResult(status="ok", source="powershell", value=value)
+
+    return CheckResult(
+        status="warning",
+        source=platform_name,
+        value={"interface": "", "gateway": "", "family": "inet"},
+        error="default route detection not implemented for this platform",
+    )
+
+
+def _list_tun_interfaces_darwin(runner) -> tuple[list[str], str | None]:
+    try:
+        code, stdout, stderr = _run_command(runner, ["ifconfig", "-l"], timeout=3)
+    except Exception as exc:
+        return [], str(exc)
+    if code != 0:
+        return [], (stderr.strip() or "ifconfig -l failed")
+    names = sorted(name for name in stdout.split() if _is_tun_interface_name(name))
+    return names, None
+
+
+def _list_tun_interfaces_linux(runner) -> tuple[list[str], str | None]:
+    try:
+        code, stdout, stderr = _run_command(runner, ["ip", "-o", "link", "show"], timeout=3)
+    except Exception as exc:
+        return [], str(exc)
+    if code != 0:
+        return [], (stderr.strip() or "ip link show failed")
+    names: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line or ":" not in line:
+            continue
+        parts = line.split(":", 2)
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip().split("@", 1)[0]
+        if _is_tun_interface_name(name):
+            names.append(name)
+    return sorted(set(names)), None
+
+
+def _list_tun_interfaces_windows(runner) -> tuple[list[str], str | None]:
+    script = (
+        "Get-NetAdapter -ErrorAction SilentlyContinue "
+        "| Where-Object { $_.Status -eq 'Up' -and "
+        "($_.InterfaceDescription -match 'WireGuard|Wintun|TAP-Windows|Tailscale' "
+        "-or $_.Name -match '^(utun|tun|tap|wg|tailscale)') } "
+        "| Select-Object -ExpandProperty Name"
+    )
+    try:
+        code, stdout, stderr = _run_command(
+            runner, ["powershell", "-NoProfile", "-Command", script], timeout=8
+        )
+    except Exception as exc:
+        return [], str(exc)
+    if code != 0:
+        return [], (stderr.strip() or "Get-NetAdapter failed")
+    names = sorted({line.strip() for line in stdout.splitlines() if line.strip()})
+    return names, None
+
+
+_MAC_RE = None  # reserved for future re-use
+
+
+def _extract_mac_from_text(text: str) -> str | None:
+    import re
+    global _MAC_RE
+    if _MAC_RE is None:
+        _MAC_RE = re.compile(r"\b([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b")
+    match = _MAC_RE.search(text)
+    if not match:
+        return None
+    raw = match.group(1)
+    parts = raw.split(":")
+    normalized = ":".join(p.zfill(2).upper() for p in parts)
+    if normalized in {"00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"}:
+        return None
+    return normalized
+
+
+def collect_gateway_mac(
+    default_route: CheckResult | None = None,
+    platform_name: str | None = None,
+    runner=None,
+) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+
+    gateway = ""
+    if (
+        default_route is not None
+        and default_route.status == "ok"
+        and isinstance(default_route.value, dict)
+    ):
+        gateway = (default_route.value.get("gateway") or "").strip()
+    if not gateway:
+        return CheckResult(
+            status="warning",
+            source="arp",
+            value={"gateway": "", "mac": "", "vendor": "", "category": ""},
+            error="default gateway unavailable",
+        )
+
+    if platform_name == "Darwin":
+        try:
+            code, stdout, stderr = _run_command(runner, ["arp", "-n", gateway], timeout=3)
+        except Exception as exc:
+            return CheckResult(status="warning", source="arp", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="arp",
+                error=stderr.strip() or "arp lookup failed",
+            )
+        mac = _extract_mac_from_text(stdout)
+        source = "arp"
+    elif platform_name == "Linux":
+        try:
+            code, stdout, stderr = _run_command(
+                runner, ["ip", "neigh", "show", gateway], timeout=3
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="ip-neigh", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="ip-neigh",
+                error=stderr.strip() or "ip neigh failed",
+            )
+        mac = _extract_mac_from_text(stdout)
+        source = "ip-neigh"
+    elif platform_name == "Windows":
+        script = (
+            f"Get-NetNeighbor -IPAddress '{gateway}' -ErrorAction SilentlyContinue "
+            "| Select-Object -First 1 -ExpandProperty LinkLayerAddress"
+        )
+        try:
+            code, stdout, stderr = _run_command(
+                runner, ["powershell", "-NoProfile", "-Command", script], timeout=8
+            )
+        except Exception as exc:
+            return CheckResult(status="warning", source="powershell", error=str(exc))
+        if code != 0:
+            return CheckResult(
+                status="warning",
+                source="powershell",
+                error=stderr.strip() or "Get-NetNeighbor failed",
+            )
+        mac = _extract_mac_from_text(stdout.replace("-", ":"))
+        source = "powershell"
+    else:
+        return CheckResult(
+            status="warning",
+            source=platform_name,
+            value={"gateway": gateway, "mac": "", "vendor": "", "category": ""},
+            error="gateway MAC detection not implemented for this platform",
+        )
+
+    if not mac:
+        return CheckResult(
+            status="warning",
+            source=source,
+            value={"gateway": gateway, "mac": "", "vendor": "", "category": ""},
+            error="could not resolve gateway MAC (ARP cache empty?)",
+        )
+
+    from .oui import lookup_oui
+    oui = lookup_oui(mac) or {}
+    return CheckResult(
+        status="ok",
+        source=source,
+        value={
+            "gateway": gateway,
+            "mac": mac,
+            "vendor": oui.get("vendor", ""),
+            "category": oui.get("category", "unknown"),
+            "oui_prefix": oui.get("prefix", mac[:8]),
+        },
+    )
+
+
+def collect_tun_mode(
+    platform_name: str | None = None,
+    runner=None,
+    default_route: CheckResult | None = None,
+) -> CheckResult:
+    platform_name = platform_name or platform.system()
+    runner = runner or subprocess.run
+
+    if platform_name == "Darwin":
+        interfaces, err = _list_tun_interfaces_darwin(runner)
+        source = "ifconfig"
+    elif platform_name == "Linux":
+        interfaces, err = _list_tun_interfaces_linux(runner)
+        source = "ip-link"
+    elif platform_name == "Windows":
+        interfaces, err = _list_tun_interfaces_windows(runner)
+        source = "powershell"
+    else:
+        return CheckResult(
+            status="warning",
+            source=platform_name,
+            value={"mode": "unknown", "detected": False, "interfaces": [], "route_interface": ""},
+            error="tun detection not implemented for this platform",
+        )
+
+    if err:
+        return CheckResult(status="warning", source=source, error=err)
+
+    route_iface = ""
+    if (
+        default_route is not None
+        and default_route.status == "ok"
+        and isinstance(default_route.value, dict)
+    ):
+        route_iface = (default_route.value.get("interface") or "").strip()
+
+    if route_iface and _is_tun_interface_name(route_iface):
+        mode = "intercepting"
+    elif interfaces:
+        mode = "idle"
+    else:
+        mode = "none"
+
+    return CheckResult(
+        status="ok",
+        source=source,
+        value={
+            "mode": mode,
+            "detected": mode == "intercepting",
+            "interfaces": interfaces,
+            "route_interface": route_iface,
+        },
     )
 
 

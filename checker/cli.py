@@ -14,11 +14,14 @@ from . import analyzer
 from .collectors import (
     collect_anthropic_endpoints,
     collect_cli_timezone,
+    collect_default_route,
     collect_dns_pollution,
     collect_dns_servers,
+    collect_gateway_mac,
     collect_ipv6,
     collect_lan_ip,
     collect_proxy_envs,
+    collect_system_locale,
     collect_system_proxy,
     collect_tun_mode,
     compare_timezones,
@@ -53,6 +56,10 @@ CHECK_ITEMS = {
     "dns-pollution",
     "proxy",
     "system-proxy",
+    "default-route",
+    "tun-mode",
+    "gateway-mac",
+    "system-locale",
     "public",
     "anthropic",
     "reputation",
@@ -73,7 +80,9 @@ CHECK_ITEMS = {
 CHECK_DEPENDENCIES = {
     "reputation": {"public"},
     "timezone": {"public"},
-    "proxy-effective": {"public", "proxy", "system-proxy"},
+    "tun-mode": {"default-route"},
+    "gateway-mac": {"default-route"},
+    "proxy-effective": {"public", "proxy", "system-proxy", "tun-mode", "default-route"},
     "asn-type": {"public"},
     "spamhaus": {"public"},
     "special-range": {"public"},
@@ -119,6 +128,10 @@ CHECK_LABELS = {
     "dns": "DNS",
     "proxy": "环境变量代理",
     "system-proxy": "系统代理",
+    "default-route": "默认路由",
+    "tun-mode": "TUN 模式",
+    "gateway-mac": "网关 MAC",
+    "system-locale": "系统语言",
     "public": "公网",
     "reputation": "IP 风险",
     "timezone": "时区",
@@ -162,6 +175,10 @@ def _progress_message(selected_checks: set[str]) -> str | None:
         "dns",
         "proxy",
         "system-proxy",
+        "default-route",
+        "tun-mode",
+        "gateway-mac",
+        "system-locale",
         "public",
         "reputation",
         "timezone",
@@ -324,12 +341,32 @@ def build_report(
             collect_cli_timezone, env=env, platform_name=platform_name, runner=runner
         ) if "timezone" in selected_checks else None
 
+        system_locale_future = pool.submit(
+            collect_system_locale, platform_name=platform_name, runner=runner, env=env
+        ) if "system-locale" in selected_checks else None
+
         system_proxy_future = pool.submit(
             collect_system_proxy, platform_name=platform_name, runner=runner
         ) if "system-proxy" in selected_checks else None
-        tun_mode_future = pool.submit(
-            collect_tun_mode, platform_name=platform_name, runner=runner
-        ) if "proxy-effective" in selected_checks else None
+        default_route_future = pool.submit(
+            collect_default_route, platform_name=platform_name, runner=runner
+        ) if "default-route" in selected_checks else None
+
+        def _tun_mode_task():
+            dr = default_route_future.result() if default_route_future else None
+            return collect_tun_mode(
+                platform_name=platform_name, runner=runner, default_route=dr
+            )
+
+        tun_mode_future = pool.submit(_tun_mode_task) if "tun-mode" in selected_checks else None
+
+        def _gateway_mac_task():
+            dr = default_route_future.result() if default_route_future else None
+            return collect_gateway_mac(
+                default_route=dr, platform_name=platform_name, runner=runner
+            )
+
+        gateway_mac_future = pool.submit(_gateway_mac_task) if "gateway-mac" in selected_checks else None
 
         dns_pollution_future = pool.submit(
             collect_dns_pollution, "api.anthropic.com", timeout
@@ -392,8 +429,11 @@ def build_report(
                 return CheckResult(status="error", source="future", error=str(exc))
 
         cli_timezone = _resolve(cli_tz_future)
+        system_locale = _resolve(system_locale_future)
         system_proxy = _resolve(system_proxy_future)
+        default_route = _resolve(default_route_future)
         tun_mode = _resolve(tun_mode_future)
+        gateway_mac = _resolve(gateway_mac_future)
         dns_pollution = _resolve(dns_pollution_future)
         anthropic = _resolve(anthropic_future)
         public_network = _resolve(public_future)
@@ -598,7 +638,10 @@ def build_report(
             "selected_checks": sorted(selected_checks),
         },
         system_proxy=system_proxy,
+        system_locale=system_locale,
         tun_mode=tun_mode,
+        default_route=default_route,
+        gateway_mac=gateway_mac,
         dns_pollution=dns_pollution,
         anthropic=anthropic,
         dual_stack=dual_stack,

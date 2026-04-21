@@ -4,15 +4,31 @@ from unittest.mock import patch
 
 from checker.collectors import (
     collect_anthropic_endpoints,
+    collect_default_route,
     collect_dns_pollution,
+    collect_gateway_mac,
+    collect_system_locale,
     collect_system_proxy,
     collect_tun_mode,
 )
+from checker.models import CheckResult
+from checker.oui import lookup_oui
 
 
 def _fake_runner_factory(returncode=0, stdout="", stderr=""):
     def _runner(args, capture_output=True, text=True, timeout=5):
         return subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)
+    return _runner
+
+
+def _dispatching_runner(dispatch_table):
+    """Returns a runner that picks stdout based on a predicate over args."""
+    def _runner(args, capture_output=True, text=True, timeout=5):
+        argv = list(args)
+        for predicate, (rc, out, err) in dispatch_table:
+            if predicate(argv):
+                return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unmatched")
     return _runner
 
 
@@ -117,19 +133,305 @@ class AnthropicEndpointTests(unittest.TestCase):
 
 
 class TunModeTests(unittest.TestCase):
-    def test_macos_utun_detected(self):
+    def test_macos_utun_intercepting_when_default_route_is_utun(self):
+        dr = CheckResult(
+            status="ok",
+            source="route",
+            value={"interface": "utun5", "gateway": "198.18.0.1", "family": "inet"},
+        )
         result = collect_tun_mode(
             platform_name="Darwin",
-            runner=_fake_runner_factory(0, "lo0 gif0 stf0 anpi0 en0 en1 utun0 utun1\n"),
+            runner=_fake_runner_factory(0, "lo0 gif0 stf0 anpi0 en0 en1 utun0 utun1 utun5\n"),
+            default_route=dr,
         )
         self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mode"], "intercepting")
         self.assertTrue(result.value["detected"])
+        self.assertEqual(result.value["route_interface"], "utun5")
+        self.assertIn("utun5", result.value["interfaces"])
+
+    def test_macos_utun_idle_when_default_route_is_ethernet(self):
+        dr = CheckResult(
+            status="ok",
+            source="route",
+            value={"interface": "en0", "gateway": "192.168.1.1", "family": "inet"},
+        )
+        result = collect_tun_mode(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, "lo0 en0 en1 utun0 utun1\n"),
+            default_route=dr,
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mode"], "idle")
+        self.assertFalse(result.value["detected"])
         self.assertEqual(result.value["interfaces"], ["utun0", "utun1"])
 
-    def test_macos_no_utun_detected(self):
+    def test_macos_no_tun_when_no_utun(self):
         result = collect_tun_mode(
             platform_name="Darwin",
             runner=_fake_runner_factory(0, "lo0 en0 en1 awdl0\n"),
         )
         self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mode"], "none")
         self.assertFalse(result.value["detected"])
+
+    def test_linux_wg_intercepting(self):
+        dr = CheckResult(
+            status="ok",
+            source="ip-route",
+            value={"interface": "wg0", "gateway": "10.0.0.1", "family": "inet"},
+        )
+        ip_link_stdout = (
+            "1: lo: <LOOPBACK,UP> mtu 65536 qdisc noqueue state UNKNOWN\n"
+            "2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500\n"
+            "5: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n"
+            "6: tun0: <POINTOPOINT,MULTICAST,UP> mtu 1500\n"
+        )
+        result = collect_tun_mode(
+            platform_name="Linux",
+            runner=_fake_runner_factory(0, ip_link_stdout),
+            default_route=dr,
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mode"], "intercepting")
+        self.assertIn("wg0", result.value["interfaces"])
+        self.assertIn("tun0", result.value["interfaces"])
+
+
+class DefaultRouteTests(unittest.TestCase):
+    MACOS_ROUTE_STDOUT = (
+        "   route to: default\n"
+        "destination: default\n"
+        "       mask: default\n"
+        "    gateway: 192.168.1.1\n"
+        "  interface: en0\n"
+        "      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>\n"
+    )
+
+    def test_macos_parses_interface_and_gateway(self):
+        result = collect_default_route(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, self.MACOS_ROUTE_STDOUT),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "en0")
+        self.assertEqual(result.value["gateway"], "192.168.1.1")
+
+    def test_macos_tun_intercept_gateway(self):
+        stdout = (
+            "   route to: default\n"
+            "    gateway: 198.18.0.1\n"
+            "  interface: utun5\n"
+        )
+        result = collect_default_route(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, stdout),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "utun5")
+
+    def test_linux_parses_ip_route_output(self):
+        stdout = "default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n"
+        result = collect_default_route(
+            platform_name="Linux",
+            runner=_fake_runner_factory(0, stdout),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "wlan0")
+        self.assertEqual(result.value["gateway"], "192.168.1.1")
+
+    def test_linux_no_default_route_returns_warning(self):
+        result = collect_default_route(
+            platform_name="Linux",
+            runner=_fake_runner_factory(0, "\n"),
+        )
+        self.assertEqual(result.status, "warning")
+
+    def test_windows_parses_pipe_delimited_output(self):
+        result = collect_default_route(
+            platform_name="Windows",
+            runner=_fake_runner_factory(0, "Ethernet|192.168.0.1\n"),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "Ethernet")
+        self.assertEqual(result.value["gateway"], "192.168.0.1")
+
+    def test_unknown_platform_returns_warning(self):
+        result = collect_default_route(platform_name="FreeBSD")
+        self.assertEqual(result.status, "warning")
+
+    def test_macos_includes_mtu_from_ifconfig(self):
+        route_stdout = (
+            "   route to: default\n"
+            "    gateway: 192.168.1.1\n"
+            "  interface: en0\n"
+        )
+        ifconfig_stdout = (
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tether aa:bb:cc:dd:ee:ff\n"
+        )
+        runner = _dispatching_runner([
+            (lambda argv: argv[:3] == ["route", "-n", "get"],
+             (0, route_stdout, "")),
+            (lambda argv: argv[0] == "ifconfig",
+             (0, ifconfig_stdout, "")),
+        ])
+        result = collect_default_route(platform_name="Darwin", runner=runner)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "en0")
+        self.assertEqual(result.value["mtu"], 1500)
+
+    def test_linux_includes_mtu_from_ip_link(self):
+        route_stdout = "default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n"
+        link_stdout = (
+            "3: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1420 qdisc mq state UP\n"
+        )
+        runner = _dispatching_runner([
+            (lambda argv: argv[:4] == ["ip", "-o", "-4", "route"],
+             (0, route_stdout, "")),
+            (lambda argv: argv[:4] == ["ip", "-o", "link", "show"],
+             (0, link_stdout, "")),
+        ])
+        result = collect_default_route(platform_name="Linux", runner=runner)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mtu"], 1420)
+
+
+class OUILookupTests(unittest.TestCase):
+    def test_lookup_home_router_prefix(self):
+        result = lookup_oui("A4:2B:B0:11:22:33")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["category"], "home-router")
+        self.assertIn("TP-Link", result["vendor"])
+
+    def test_lookup_vm_prefix(self):
+        result = lookup_oui("00:50:56:aa:bb:cc")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["category"], "virtual-machine")
+
+    def test_lookup_dash_delimiter(self):
+        result = lookup_oui("08-00-27-aa-bb-cc")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["category"], "virtual-machine")
+
+    def test_lookup_unknown_returns_none(self):
+        result = lookup_oui("DE:AD:BE:EF:12:34")
+        self.assertIsNone(result)
+
+    def test_lookup_empty_returns_none(self):
+        self.assertIsNone(lookup_oui(""))
+        self.assertIsNone(lookup_oui("not-a-mac"))
+
+
+class GatewayMacTests(unittest.TestCase):
+    def test_macos_parses_arp_output_and_classifies(self):
+        dr = CheckResult(
+            status="ok",
+            source="route",
+            value={"interface": "en0", "gateway": "192.168.1.1", "family": "inet"},
+        )
+        arp_stdout = "? (192.168.1.1) at a4:2b:b0:11:22:33 on en0 ifscope [ethernet]\n"
+        result = collect_gateway_mac(
+            default_route=dr,
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, arp_stdout),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mac"], "A4:2B:B0:11:22:33")
+        self.assertEqual(result.value["category"], "home-router")
+        self.assertIn("TP-Link", result.value["vendor"])
+
+    def test_linux_parses_ip_neigh_output(self):
+        dr = CheckResult(
+            status="ok",
+            source="ip-route",
+            value={"interface": "wlan0", "gateway": "192.168.1.1", "family": "inet"},
+        )
+        neigh_stdout = "192.168.1.1 dev wlan0 lladdr 00:50:56:aa:bb:cc REACHABLE\n"
+        result = collect_gateway_mac(
+            default_route=dr,
+            platform_name="Linux",
+            runner=_fake_runner_factory(0, neigh_stdout),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mac"], "00:50:56:AA:BB:CC")
+        self.assertEqual(result.value["category"], "virtual-machine")
+
+    def test_missing_gateway_returns_warning(self):
+        result = collect_gateway_mac(default_route=None, platform_name="Darwin")
+        self.assertEqual(result.status, "warning")
+
+    def test_arp_empty_returns_warning(self):
+        dr = CheckResult(
+            status="ok",
+            source="route",
+            value={"interface": "en0", "gateway": "192.168.1.1", "family": "inet"},
+        )
+        result = collect_gateway_mac(
+            default_route=dr,
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, "? (192.168.1.1) at (incomplete) on en0\n"),
+        )
+        self.assertEqual(result.status, "warning")
+
+    def test_windows_parses_dashed_mac(self):
+        dr = CheckResult(
+            status="ok",
+            source="powershell",
+            value={"interface": "Ethernet", "gateway": "192.168.0.1", "family": "inet"},
+        )
+        result = collect_gateway_mac(
+            default_route=dr,
+            platform_name="Windows",
+            runner=_fake_runner_factory(0, "A4-2B-B0-11-22-33\n"),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["mac"], "A4:2B:B0:11:22:33")
+
+
+class SystemLocaleTests(unittest.TestCase):
+    MACOS_DEFAULTS_STDOUT = (
+        "(\n"
+        '    "zh-Hans-CN",\n'
+        '    "en-US"\n'
+        ")\n"
+    )
+
+    def test_macos_parses_apple_languages(self):
+        result = collect_system_locale(
+            platform_name="Darwin",
+            runner=_fake_runner_factory(0, self.MACOS_DEFAULTS_STDOUT),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["primary"], "zh-Hans-CN")
+        self.assertEqual(result.value["language"], "zh")
+        self.assertEqual(result.value["region"], "CN")
+
+    def test_linux_reads_env_lang(self):
+        result = collect_system_locale(
+            platform_name="Linux",
+            env={"LANG": "zh_CN.UTF-8"},
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["language"], "zh")
+        self.assertEqual(result.value["region"], "CN")
+
+    def test_linux_skips_posix_locale(self):
+        result = collect_system_locale(
+            platform_name="Linux",
+            env={"LANG": "C"},
+        )
+        self.assertEqual(result.status, "warning")
+
+    def test_windows_parses_get_culture(self):
+        result = collect_system_locale(
+            platform_name="Windows",
+            runner=_fake_runner_factory(0, "en-US\n"),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["language"], "en")
+        self.assertEqual(result.value["region"], "US")
+
+    def test_unknown_platform_returns_warning(self):
+        result = collect_system_locale(platform_name="FreeBSD")
+        self.assertEqual(result.status, "warning")

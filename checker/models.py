@@ -53,6 +53,9 @@ class DiagnosticReport:
     dns_pollution: CheckResult | None = None
     anthropic: CheckResult | None = None
     dual_stack: CheckResult | None = None
+    default_route: CheckResult | None = None
+    gateway_mac: CheckResult | None = None
+    system_locale: CheckResult | None = None
     proxy_effective: CheckResult | None = None
     cf_trace: CheckResult | None = None
     asn_type: CheckResult | None = None
