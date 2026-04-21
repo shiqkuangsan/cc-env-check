@@ -777,21 +777,33 @@ def collect_default_route(
                 value={"interface": "", "gateway": "", "family": "inet"},
                 error="no default route found",
             )
-        interface = ""
-        gateway = ""
-        tokens = lines[0].split()
-        for idx, token in enumerate(tokens):
-            if token == "via" and idx + 1 < len(tokens):
-                gateway = tokens[idx + 1]
-            elif token == "dev" and idx + 1 < len(tokens):
-                interface = tokens[idx + 1]
-        if not interface:
+        candidates: list[tuple[int, str, str]] = []
+        for line in lines:
+            iface = ""
+            gw = ""
+            metric = 0
+            tokens = line.split()
+            for idx, token in enumerate(tokens):
+                if token == "via" and idx + 1 < len(tokens):
+                    gw = tokens[idx + 1]
+                elif token == "dev" and idx + 1 < len(tokens):
+                    iface = tokens[idx + 1]
+                elif token == "metric" and idx + 1 < len(tokens):
+                    try:
+                        metric = int(tokens[idx + 1])
+                    except ValueError:
+                        metric = 0
+            if iface:
+                candidates.append((metric, iface, gw))
+        if not candidates:
             return CheckResult(
                 status="warning",
                 source="ip-route",
-                value={"interface": "", "gateway": gateway, "family": "inet"},
+                value={"interface": "", "gateway": "", "family": "inet"},
                 error="default route interface not found",
             )
+        candidates.sort(key=lambda t: t[0])
+        _, interface, gateway = candidates[0]
         value = {"interface": interface, "gateway": gateway, "family": "inet"}
         mtu = _fetch_interface_mtu(platform_name, runner, interface)
         if mtu:
@@ -801,9 +813,15 @@ def collect_default_route(
     if platform_name == "Windows":
         script = (
             "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue "
-            "| Sort-Object -Property RouteMetric "
-            "| Select-Object -First 1 InterfaceAlias,NextHop "
-            "| ForEach-Object { \"$($_.InterfaceAlias)|$($_.NextHop)\" }"
+            "| ForEach-Object { "
+            "$if = Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex "
+            "-AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+            "$ifm = if ($if) { $if.InterfaceMetric } else { 0 }; "
+            "[PSCustomObject]@{ Alias = $_.InterfaceAlias; NextHop = $_.NextHop; "
+            "EffMetric = [int]$_.RouteMetric + [int]$ifm } } "
+            "| Sort-Object -Property EffMetric "
+            "| Select-Object -First 1 "
+            "| ForEach-Object { \"$($_.Alias)|$($_.NextHop)\" }"
         )
         try:
             code, stdout, stderr = _run_command(

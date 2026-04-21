@@ -296,6 +296,51 @@ class DefaultRouteTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.value["mtu"], 1420)
 
+    def test_linux_multiple_defaults_picks_lowest_metric(self):
+        # Reviewer finding #2 (Codex): with multiple default routes the
+        # previously implemented "lines[0]" picked whatever ordering the
+        # kernel returned rather than the lowest-metric (preferred) route.
+        route_stdout = (
+            "default via 10.0.0.1 dev wg0 metric 600\n"
+            "default via 192.168.1.1 dev en0 proto dhcp metric 100\n"
+            "default dev tun0 scope link metric 50\n"
+        )
+        link_stdout = (
+            "5: tun0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1380 qdisc noqueue state UNKNOWN\n"
+        )
+        runner = _dispatching_runner([
+            (lambda argv: argv[:4] == ["ip", "-o", "-4", "route"],
+             (0, route_stdout, "")),
+            (lambda argv: argv[:4] == ["ip", "-o", "link", "show"],
+             (0, link_stdout, "")),
+        ])
+        result = collect_default_route(platform_name="Linux", runner=runner)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "tun0")
+        self.assertEqual(result.value["gateway"], "")
+        self.assertEqual(result.value["mtu"], 1380)
+
+    def test_linux_missing_metric_token_treated_as_zero(self):
+        # Route without explicit metric gets kernel default 0 — should beat
+        # a route that has metric 100.
+        route_stdout = (
+            "default via 192.168.1.1 dev en0\n"
+            "default via 10.0.0.1 dev wg0 metric 100\n"
+        )
+        link_stdout = (
+            "2: en0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP\n"
+        )
+        runner = _dispatching_runner([
+            (lambda argv: argv[:4] == ["ip", "-o", "-4", "route"],
+             (0, route_stdout, "")),
+            (lambda argv: argv[:4] == ["ip", "-o", "link", "show"],
+             (0, link_stdout, "")),
+        ])
+        result = collect_default_route(platform_name="Linux", runner=runner)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.value["interface"], "en0")
+        self.assertEqual(result.value["gateway"], "192.168.1.1")
+
 
 class OUILookupTests(unittest.TestCase):
     def test_lookup_home_router_prefix(self):
