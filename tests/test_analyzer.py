@@ -594,6 +594,26 @@ class AnalyzerTests(unittest.TestCase):
         self.assertIn("代理", summary)
         self.assertIn("⚠️", summary)
 
+    def test_compute_summary_likely_proxy_wins_over_dual_stack_skipped(self):
+        # Reviewer finding #3: when both apply, the more specific likely-proxy
+        # message should surface instead of the dual-stack-skipped fallback.
+        report = _base(
+            dual_stack=CheckResult(
+                status="warning",
+                source="dual-stack",
+                value=None,
+                error="dual-stack skipped because proxy-configured env makes family-specific egress ambiguous",
+            ),
+        )
+        summary = compute_summary(
+            report,
+            [],
+            purity_verdict="likely-proxy",
+            purity_confidence="high",
+        )
+        self.assertIn("代理", summary)
+        self.assertNotIn("已跳过双栈", summary)
+
     def test_analyze_emits_fake_ip_warning_from_dns_pollution(self):
         report = _base(
             dns_pollution=CheckResult(
@@ -757,6 +777,40 @@ class AnalyzerTests(unittest.TestCase):
                     "hostname": "api.anthropic.com",
                     "local": ["160.79.104.10"],
                     "remote": ["160.79.104.10"],
+                },
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "fake-ip" in f.title]
+        self.assertEqual(matches, [])
+
+    def test_fake_ip_does_not_flag_legitimate_28_slash_8_dod_range(self):
+        # 28.0.0.0/8 is a real, routed US DoD allocation, not a fake-ip range.
+        report = _base(
+            dns_pollution=CheckResult(
+                status="ok",
+                source="dns-pollution",
+                value={
+                    "hostname": "api.anthropic.com",
+                    "local": ["28.1.2.3"],
+                    "remote": ["28.1.2.3"],
+                },
+            ),
+        )
+        findings, _summary = analyze(report)
+        matches = [f for f in findings if "fake-ip" in f.title]
+        self.assertEqual(matches, [], "28.0.0.0/8 is a legitimate public range, not fake-ip")
+
+    def test_fake_ip_does_not_flag_class_e_range(self):
+        # 240.0.0.0/4 is reserved class E; it should not be treated as fake-ip.
+        report = _base(
+            dns_pollution=CheckResult(
+                status="ok",
+                source="dns-pollution",
+                value={
+                    "hostname": "api.anthropic.com",
+                    "local": ["240.1.2.3"],
+                    "remote": ["240.1.2.3"],
                 },
             ),
         )

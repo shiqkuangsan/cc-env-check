@@ -131,9 +131,7 @@ def classify_ipv6(value: str) -> str:
 
 
 FAKE_IP_NETWORKS = (
-    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 benchmarking; Clash / mihomo fake-ip default
-    ipaddress.ip_network("28.0.0.0/8"),      # some mihomo / Surge fake-ip variants
-    ipaddress.ip_network("240.0.0.0/4"),     # class E reserved; some clients abuse it
+    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 benchmarking; de facto Clash / mihomo / Surge fake-ip default
 )
 
 
@@ -763,6 +761,8 @@ def compute_summary(
     )
     if geo_block:
         return "❌ 出口 IP 位于 Anthropic 不支持区域，CC 无法使用"
+    if purity_verdict == "likely-proxy" and not critical and not errors:
+        return "⚠️ 出口流量经代理（Cloudflare WARP / Zero Trust / TUN），非住宅/原生 IP"
     if (
         report.dual_stack
         and report.dual_stack.status == "warning"
@@ -775,8 +775,6 @@ def compute_summary(
         if purity_confidence == "low":
             return "⚠️ Purity 关键信号不足，当前结论不确定"
         return "⚠️ Purity 判定不明确（出口环境处于灰区，ASN 类别或风险分未落入明确区间）"
-    if purity_verdict == "likely-proxy" and not critical and not errors:
-        return "⚠️ 出口流量经代理（Cloudflare WARP / Zero Trust / TUN），非住宅/原生 IP"
     if critical:
         return f"❌ 发现 {len(critical)} 项严重问题，建议优先处理"
     if errors:
