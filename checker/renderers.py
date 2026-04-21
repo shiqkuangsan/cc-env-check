@@ -5,9 +5,28 @@ import json
 import os
 import sys
 
+from .analyzer import classify_dns_servers, classify_ipv6, classify_mtu
 from .collectors import describe_dns_server
 from .i18n import labels as _labels_for
 from .models import CheckResult, DiagnosticReport, Finding
+
+
+def _public_ip_of(report: DiagnosticReport) -> str:
+    pn = report.public_network
+    if pn and pn.status == "ok" and isinstance(pn.value, dict):
+        return (pn.value.get("ip") or "").strip()
+    return ""
+
+
+def cross_verify_urls(ip: str) -> dict[str, str]:
+    if not ip:
+        return {}
+    return {
+        "ping0": f"https://ping0.cc/ip/{ip}",
+        "ippure": f"https://ippure.com/{ip}",
+        "scamalytics": f"https://scamalytics.com/ip/{ip}",
+        "ipinfo": f"https://ipinfo.io/{ip}",
+    }
 
 
 def build_json_payload(report: DiagnosticReport) -> dict:
@@ -25,6 +44,12 @@ def build_json_payload(report: DiagnosticReport) -> dict:
         payload["system_proxy"] = report.system_proxy.to_dict()
     if report.tun_mode is not None:
         payload["tun_mode"] = report.tun_mode.to_dict()
+    if report.default_route is not None:
+        payload["default_route"] = report.default_route.to_dict()
+    if report.gateway_mac is not None:
+        payload["gateway_mac"] = report.gateway_mac.to_dict()
+    if report.system_locale is not None:
+        payload["system_locale"] = report.system_locale.to_dict()
     if report.dns_pollution is not None:
         payload["dns_pollution"] = report.dns_pollution.to_dict()
     if report.anthropic is not None:
@@ -57,6 +82,9 @@ def build_json_payload(report: DiagnosticReport) -> dict:
         payload["findings"] = [f.to_dict() for f in report.findings]
     if report.summary:
         payload["summary"] = report.summary
+    xv = cross_verify_urls(_public_ip_of(report))
+    if xv:
+        payload["cross_verify_urls"] = xv
     return payload
 
 
@@ -122,6 +150,16 @@ def render_markdown(report: DiagnosticReport, lang: str = "zh") -> str:
         lines.append("")
         for warning in report.warnings:
             lines.append(f"- {warning}")
+        lines.append("")
+
+    xv = cross_verify_urls(_public_ip_of(report))
+    if xv:
+        lines.append(f"## 💡 {labels['cross_verify_header']}")
+        lines.append("")
+        lines.append(labels["cross_verify_hint"])
+        lines.append("")
+        for name, url in xv.items():
+            lines.append(f"- [{name}]({url})")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -213,11 +251,16 @@ def _show_result(result: CheckResult, fallback: str = "-") -> str:
     return _paint(result.status, str(result.value))
 
 
-def _ipv6_hint(ipv6_result: CheckResult, proxy_envs: dict) -> str:
+def _ipv6_hint(ipv6_result: CheckResult, proxy_envs: dict, labels: dict | None = None) -> str:
+    labels = labels or {}
     if ipv6_result.status == "ok":
+        raw = ipv6_result.value if isinstance(ipv6_result.value, str) else ""
+        category = classify_ipv6(raw)
+        cat_label_key = f"ipv6_cat_{category.replace('-', '_')}"
+        cat_label = labels.get(cat_label_key, category)
         if proxy_envs:
-            return _tag("IPv4 走代理但 IPv6 可能裸奔")
-        return _tag("已启用")
+            return _tag(f"{cat_label}  IPv4 走代理但 IPv6 可能裸奔")
+        return _tag(cat_label)
     return _tag("防裸奔")
 
 
@@ -239,16 +282,23 @@ def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, s
         proxy_envs = (report.local.get("proxy_envs") or CheckResult(status="ok", value={})).value or {}
         rows.append((
             L["ipv6"],
-            f"{_show_result(ipv6)}  {_ipv6_hint(ipv6, proxy_envs)}",
+            f"{_show_result(ipv6)}  {_ipv6_hint(ipv6, proxy_envs, L)}",
         ))
 
     dns_result = report.local.get("dns_servers")
     if dns_result:
-        if dns_result.status == "ok":
-            servers = [describe_dns_server(server) for server in dns_result.value]
-            if servers:
-                rows.append((L["dns_servers"], _paint(dns_result.status, servers[0])))
-                for item in servers[1:]:
+        if dns_result.status == "ok" and isinstance(dns_result.value, list):
+            classification = classify_dns_servers(dns_result.value)
+            categories = classification["categories"]
+            lines: list[tuple[str, str]] = []
+            for server in dns_result.value:
+                cat = categories.get(server, "unknown")
+                cat_label = L.get(f"dns_cat_{cat.replace('-', '_')}", cat)
+                described = describe_dns_server(server)
+                lines.append((server, f"{described}  {_tag(cat_label)}"))
+            if lines:
+                rows.append((L["dns_servers"], _paint(dns_result.status, lines[0][1])))
+                for _ip, item in lines[1:]:
                     rows.append(("", _paint(dns_result.status, item)))
             else:
                 rows.append((L["dns_servers"], _show_result(dns_result)))
@@ -349,19 +399,85 @@ def _table_rows(report: DiagnosticReport, lang: str = "zh") -> list[tuple[str, s
         else:
             rows.append((L["system_proxy"], _show_result(sp, fallback=L["phrase_unknown"])))
 
+    if report.default_route is not None:
+        dr = report.default_route
+        if dr.status == "ok" and isinstance(dr.value, dict):
+            iface = dr.value.get("interface") or ""
+            gw = dr.value.get("gateway") or ""
+            mtu = dr.value.get("mtu")
+            if iface and gw:
+                body = L["phrase_default_route_via"].format(iface=iface, gateway=gw)
+            elif iface:
+                body = L["phrase_default_route_direct"].format(iface=iface)
+            else:
+                body = L["phrase_default_route_unknown"]
+            if mtu:
+                mtu_hint = classify_mtu(mtu)
+                mtu_tag = f"MTU {mtu}" + (f" · {mtu_hint}" if mtu_hint else "")
+                body = f"{body}  {_tag(mtu_tag)}"
+            rows.append((L["default_route"], body))
+        else:
+            rows.append((L["default_route"], _show_result(dr, fallback=L["phrase_default_route_unknown"])))
+
+    if report.gateway_mac is not None:
+        gm = report.gateway_mac
+        if gm.status == "ok" and isinstance(gm.value, dict):
+            mac = gm.value.get("mac") or ""
+            vendor = gm.value.get("vendor") or ""
+            category = gm.value.get("category") or "unknown"
+            cat_label = L.get(f"oui_cat_{category.replace('-', '_')}", category)
+            if vendor:
+                body = f"{mac}  {vendor}  {_tag(cat_label)}"
+            else:
+                body = f"{mac}  {_tag(cat_label)}"
+            rows.append((L["gateway_mac"], body))
+        else:
+            rows.append((L["gateway_mac"], _show_result(gm, fallback=L["phrase_unknown"])))
+
+    if report.system_locale is not None:
+        sl = report.system_locale
+        if sl.status == "ok" and isinstance(sl.value, dict):
+            primary = sl.value.get("primary") or ""
+            region = sl.value.get("region") or ""
+            body = primary
+            if region:
+                body = f"{primary}  {_tag(region)}"
+            rows.append((L["system_locale"], body))
+        else:
+            rows.append((L["system_locale"], _show_result(sl, fallback=L["phrase_unknown"])))
+
     if report.tun_mode is not None:
         tun = report.tun_mode
         if tun.status == "ok":
             tunv = tun.value or {}
-            if tunv.get("detected"):
-                interfaces_list = tunv.get("interfaces") or []
-                if len(interfaces_list) > 3:
+            mode = (tunv.get("mode") or "").strip() or (
+                "intercepting" if tunv.get("detected") else ("idle" if tunv.get("interfaces") else "none")
+            )
+            interfaces_list = tunv.get("interfaces") or []
+            route_iface = tunv.get("route_interface") or ""
+            if mode == "intercepting":
+                if route_iface:
+                    detail = route_iface
+                elif len(interfaces_list) > 3:
                     detail = L["phrase_tun_interface_count"].format(count=len(interfaces_list))
                 else:
                     detail = ", ".join(interfaces_list) or L["phrase_tun_detected"]
-                rows.append((L["tun_mode"], _paint("warning", f"{detail}  {_tag(L['phrase_tun_intercept_hint'])}")))
+                rows.append((
+                    L["tun_mode"],
+                    _paint(
+                        "warning",
+                        f"{L['phrase_tun_intercepting']}: {detail}  {_tag(L['phrase_tun_intercept_hint'])}",
+                    ),
+                ))
+            elif mode == "idle":
+                if len(interfaces_list) > 3:
+                    detail = L["phrase_tun_interface_count"].format(count=len(interfaces_list))
+                else:
+                    detail = ", ".join(interfaces_list)
+                body = f"{L['phrase_tun_idle']} ({detail})" if detail else L["phrase_tun_idle"]
+                rows.append((L["tun_mode"], _paint("ok", body)))
             else:
-                rows.append((L["tun_mode"], _paint("ok", L["phrase_tun_not_detected"])))
+                rows.append((L["tun_mode"], _paint("ok", L["phrase_tun_none"])))
         else:
             rows.append((L["tun_mode"], _show_result(tun, fallback=L["phrase_unknown"])))
 
@@ -637,6 +753,14 @@ def render_table(report: DiagnosticReport, verbose: bool = False, lang: str = "z
         output.append("")
         output.extend(finding_lines)
 
+    xv = cross_verify_urls(_public_ip_of(report))
+    if xv:
+        output.append("")
+        output.append(f"  💡 {labels['cross_verify_header']}")
+        output.append(f"     {labels['cross_verify_hint']}")
+        for name, url in xv.items():
+            output.append(f"     - {name}: {url}")
+
     if verbose:
         verbose_lines: list[str] = []
         for section_name, result in report.local.items():
@@ -660,6 +784,12 @@ def render_table(report: DiagnosticReport, verbose: bool = False, lang: str = "z
             verbose_lines.append(f"- system_proxy [{report.system_proxy.source}]: {report.system_proxy.error}")
         if report.tun_mode and report.tun_mode.error:
             verbose_lines.append(f"- tun_mode [{report.tun_mode.source}]: {report.tun_mode.error}")
+        if report.default_route and report.default_route.error:
+            verbose_lines.append(f"- default_route [{report.default_route.source}]: {report.default_route.error}")
+        if report.gateway_mac and report.gateway_mac.error:
+            verbose_lines.append(f"- gateway_mac [{report.gateway_mac.source}]: {report.gateway_mac.error}")
+        if report.system_locale and report.system_locale.error:
+            verbose_lines.append(f"- system_locale [{report.system_locale.source}]: {report.system_locale.error}")
         if report.dns_pollution and report.dns_pollution.error:
             verbose_lines.append(f"- dns_pollution [{report.dns_pollution.source}]: {report.dns_pollution.error}")
         if report.anthropic and report.anthropic.error:

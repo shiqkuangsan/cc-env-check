@@ -1,7 +1,7 @@
 import unittest
 
 from checker.models import CheckResult, DiagnosticReport
-from checker.renderers import build_json_payload, render_table
+from checker.renderers import build_json_payload, cross_verify_urls, render_markdown, render_table
 
 
 class RendererTests(unittest.TestCase):
@@ -240,3 +240,50 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(payload["rpki"]["value"]["status"], "valid")
         self.assertEqual(payload["purity_verdict"], "likely-isp-native")
         self.assertEqual(payload["purity_confidence"], "high")
+
+
+class CrossVerifyTests(unittest.TestCase):
+    def test_urls_contain_ip(self):
+        urls = cross_verify_urls("1.2.3.4")
+        self.assertIn("ping0", urls)
+        self.assertIn("ippure", urls)
+        self.assertIn("scamalytics", urls)
+        self.assertTrue(all("1.2.3.4" in url for url in urls.values()))
+
+    def test_empty_ip_returns_empty(self):
+        self.assertEqual(cross_verify_urls(""), {})
+
+    def test_json_payload_includes_cross_verify(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "8.8.8.8"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+        )
+        payload = build_json_payload(report)
+        self.assertIn("cross_verify_urls", payload)
+        self.assertIn("8.8.8.8", payload["cross_verify_urls"]["ping0"])
+
+    def test_markdown_render_includes_cross_verify_section(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "8.8.8.8"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            metadata={"platform": "Darwin", "python": "3.11"},
+        )
+        md = render_markdown(report)
+        self.assertIn("交叉验证", md)
+        self.assertIn("ping0.cc/ip/8.8.8.8", md)
+
+    def test_table_render_includes_cross_verify_section(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "8.8.8.8"}, source="ipapi.co"),
+            reputation={},
+            timezone=CheckResult(status="warning", value="skipped", source="comparison"),
+            metadata={"platform": "Darwin", "python": "3.11"},
+        )
+        out = render_table(report)
+        self.assertIn("交叉验证", out)
+        self.assertIn("ping0.cc/ip/8.8.8.8", out)
