@@ -322,6 +322,29 @@ class OUILookupTests(unittest.TestCase):
         self.assertIsNone(lookup_oui(""))
         self.assertIsNone(lookup_oui("not-a-mac"))
 
+    def test_no_duplicate_prefixes_in_table(self):
+        # Reviewer finding #5: duplicate dict keys let the later entry silently
+        # override the earlier one (00:25:9E was classified as both
+        # home-router and carrier).  Guard against regressions by re-parsing
+        # the module source and counting prefix occurrences.
+        from pathlib import Path
+        import re
+
+        src = Path(__file__).resolve().parent.parent / "checker" / "oui.py"
+        prefixes = re.findall(r'"([0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2})":', src.read_text())
+        seen = set()
+        dups = []
+        for prefix in prefixes:
+            if prefix in seen:
+                dups.append(prefix)
+            seen.add(prefix)
+        self.assertEqual(dups, [], f"duplicate OUI prefixes: {dups}")
+
+    def test_huawei_00_25_9e_classified_as_home_router(self):
+        result = lookup_oui("00:25:9E:aa:bb:cc")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["category"], "home-router")
+
 
 class GatewayMacTests(unittest.TestCase):
     def test_macos_parses_arp_output_and_classifies(self):

@@ -90,7 +90,6 @@ _OUI_TABLE: dict[str, tuple[str, str]] = {
     "00:1F:D6": ("ZTE (家宽 CPE)", "carrier"),
     "00:1D:82": ("ZTE (家宽 CPE)", "carrier"),
     "00:23:89": ("Huawei (家宽 CPE)", "carrier"),
-    "00:25:9E": ("Huawei (家宽 CPE)", "carrier"),
     "00:18:82": ("Huawei (家宽 CPE)", "carrier"),
     "00:E0:FC": ("Huawei (家宽 CPE)", "carrier"),
     "00:1A:6B": ("Comcast / Arris", "carrier"),
