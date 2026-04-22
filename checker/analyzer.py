@@ -205,6 +205,35 @@ def _is_fake_ip(value: str) -> bool:
     return any(addr in net for net in FAKE_IP_NETWORKS)
 
 
+def _is_tun_intercepting(report: DiagnosticReport) -> bool:
+    """True when system default route is taken over by a TUN/WG/tap interface."""
+    tun = report.tun_mode
+    if not tun or not isinstance(tun.value, dict):
+        return False
+    return (tun.value.get("mode") or "").strip().lower() == "intercepting"
+
+
+def _is_flow_proxied(report: DiagnosticReport) -> bool:
+    """True when traffic is clearly being taken over by a proxy client.
+
+    Covers both hard interception (TUN owning default route) and soft
+    interception (Clash/mihomo fake-ip + Cloudflare WARP/Gateway), so that
+    side-effects like ``proxy == direct`` or ``DNS stub mismatch`` can be
+    recognized as expected rather than flagged as real problems.
+    """
+    if _is_tun_intercepting(report):
+        return True
+    if _collect_fake_ip_hits(report):
+        return True
+    cf = report.cf_trace
+    if cf and isinstance(cf.value, dict):
+        warp = (cf.value.get("warp") or "").strip().lower()
+        gateway = (cf.value.get("gateway") or "").strip().lower()
+        if warp in {"on", "plus"} or gateway == "on":
+            return True
+    return False
+
+
 def _collect_fake_ip_hits(report: DiagnosticReport) -> dict[str, list[str]]:
     """Return {source_label: [ip, ...]} for each context where fake-ip IPs appear."""
     hits: dict[str, list[str]] = {}
@@ -225,8 +254,28 @@ def _collect_fake_ip_hits(report: DiagnosticReport) -> dict[str, list[str]]:
     return hits
 
 
-def _append(findings: list[Finding], severity: str, title: str, advice: str, related: list[str]) -> None:
-    findings.append(Finding(severity=severity, title=title, advice=advice, related=related))
+def _append(
+    findings: list[Finding],
+    severity: str,
+    title: str,
+    advice: str,
+    related: list[str],
+    *,
+    is_expected: bool = False,
+    expected_reason: str = "",
+    action_type: str = "investigate",
+) -> None:
+    findings.append(
+        Finding(
+            severity=severity,
+            title=title,
+            advice=advice,
+            related=related,
+            is_expected=is_expected,
+            expected_reason=expected_reason,
+            action_type=action_type,
+        )
+    )
 
 
 def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
@@ -241,6 +290,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 "Anthropic 核心端点不可达",
                 "检查代理/DNS/防火墙；确认 api.anthropic.com / claude.ai 能走 443 出去",
                 ["anthropic"],
+                action_type="change-proxy",
             )
         elif anthropic.status == "warning":
             _append(
@@ -249,7 +299,36 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 "Anthropic 部分端点异常",
                 "查看 verbose 日志，确认具体端点延迟或握手问题",
                 ["anthropic"],
+                action_type="investigate",
             )
+
+        if isinstance(anthropic.value, dict):
+            for endpoint in anthropic.value.get("endpoints") or []:
+                if not isinstance(endpoint, dict):
+                    continue
+                host = endpoint.get("host") or ""
+                if not host:
+                    continue
+                if not endpoint.get("reachable"):
+                    _append(
+                        findings,
+                        "error",
+                        f"{host} 连接失败",
+                        "可能是 DNS 污染 / 防火墙丢包 / 代理节点出站受限；优先换代理节点或检查 DNS",
+                        ["anthropic"],
+                        action_type="change-node",
+                    )
+                    continue
+                tls_ms = endpoint.get("tls_ms")
+                if isinstance(tls_ms, (int, float)) and tls_ms > 3000:
+                    _append(
+                        findings,
+                        "warning",
+                        f"{host} TLS 握手 {int(tls_ms)}ms 偏慢",
+                        "代理节点到 Anthropic 后端质量不佳；CC 会话期间可能间歇超时，考虑换更近的节点",
+                        ["anthropic"],
+                        action_type="change-node",
+                    )
 
     api_geo_block = False
     if anthropic and isinstance(anthropic.value, dict):
@@ -286,7 +365,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "更换为受支持区域的节点（如美/日/新/欧）。命中信号："
             + "；".join(reasons)
         )
-        _append(findings, "critical", title, advice, related)
+        _append(findings, "critical", title, advice, related, action_type="change-node")
 
     special_range = report.special_range
     if (
@@ -302,6 +381,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"出口 IP 属于特殊用途地址（{label}）",
             "当前出口不是正常公网可用地址；检查代理/TUN/fake-ip 设置，或更换节点",
             ["special_range"],
+            action_type="change-node",
         )
 
     pollution = report.dns_pollution
@@ -312,14 +392,19 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "DNS 解析结果与可信 DoH 不一致，疑似被污染",
             "在代理客户端启用 DoH/DoT 或 fake-ip 模式；或将系统 DNS 换成 1.1.1.1 / 8.8.8.8",
             ["dns_pollution"],
+            action_type="fix-dns",
         )
     elif pollution is not None and pollution.details.get("reason") == "local_stub_mismatch":
+        proxied = _is_flow_proxied(report)
         _append(
             findings,
             "warning",
             "本地 DNS stub 与 DoH 结果不同",
             "你在用 dnsmasq / fake-ip / TUN 时这可能是预期行为；重点确认上游 DNS 和 Clash DNS 配置是否符合预期",
             ["dns_pollution", "dns_servers"],
+            is_expected=proxied,
+            expected_reason="proxy_routed" if proxied else "",
+            action_type="ignore" if proxied else "fix-dns",
         )
 
     tz_result = report.timezone
@@ -330,6 +415,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "本机时区与公网出口时区不一致",
             "统一为实际出口所在时区，避免服务端风控或日志异常",
             ["timezone"],
+            action_type="investigate",
         )
 
     dual = report.dual_stack
@@ -343,6 +429,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"IPv4({v4_country or '?'}) / IPv6({v6_country or '?'}) 出口归属不一致",
             "在代理客户端开启 IPv6 代理，或在系统层禁用 IPv6，避免分流裸奔",
             ["dual_stack"],
+            action_type="enable-ipv6-proxy",
         )
 
     ipv6_result = report.local.get("ipv6") if report.local else None
@@ -363,16 +450,21 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "IPv4 走代理但 IPv6 可能直连",
             "在代理客户端启用 IPv6 代理或禁用本机 IPv6",
             ["ipv6", "proxy_envs"],
+            action_type="enable-ipv6-proxy",
         )
 
     proxy_eff = report.proxy_effective
     if proxy_eff and proxy_eff.status == "error":
+        proxied = _is_flow_proxied(report)
         _append(
             findings,
-            "error",
+            "warning" if proxied else "error",
             "代理出口 IP 与直连 IP 相同",
             "要么 env 代理被系统 tun/fake-ip 兜底（通常无害），要么 env 代理实际未生效；检查代理软件端口与 HTTPS_PROXY 指向",
             ["proxy_effective"],
+            is_expected=proxied,
+            expected_reason="proxy_routed" if proxied else "",
+            action_type="ignore" if proxied else "change-proxy",
         )
 
     dns_result = report.local.get("dns_servers") if report.local else None
@@ -408,6 +500,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 "DNS 走本地路由，但公网出口在海外",
                 "CDN 会按 DNS 源调度至本地，建议在代理客户端用 fake-ip 或远程 DNS",
                 ["dns_servers", "public_network"],
+                action_type="fix-dns",
             )
 
     risk = report.reputation.get("risk") if report.reputation else None
@@ -419,6 +512,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"出口 IP 风险分过高（{score}/100）",
             "更换代理节点；高风险 IP 会触发风控 / 登录验证",
             ["reputation.risk"],
+            action_type="change-node",
         )
 
     abuse = report.reputation.get("abuse") if report.reputation else None
@@ -429,6 +523,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "出口 IP 在 StopForumSpam 有高置信滥用记录",
             "更换代理节点",
             ["reputation.abuse"],
+            action_type="change-node",
         )
 
     spamhaus = report.spamhaus_drop
@@ -447,6 +542,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "出口 IP 属于 Spamhaus DROP 高危网段",
             f"立即更换节点；命中段：{sample}" if sample else "立即更换节点",
             ["spamhaus_drop"],
+            action_type="change-node",
         )
 
     rpki = report.rpki
@@ -460,6 +556,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"前缀 RPKI 校验失败（{rpki_status or 'invalid'}）",
             "该前缀的起源宣告存在异常；建议更换节点，避免使用路由合法性存疑的出口",
             ["rpki"],
+            action_type="change-node",
         )
 
     routing = report.routing_status
@@ -470,6 +567,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "出口前缀路由可见性不足或未宣告",
             "当前前缀在路由视角下信息不足；继续观察或更换更稳定的节点",
             ["routing_status"],
+            action_type="investigate",
         )
 
     asn_type = report.asn_type
@@ -493,6 +591,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "出口 IP 属于数据中心 ASN 且风险分极高",
             "强烈建议更换住宅/ISP 代理节点；Anthropic 很可能对此类 IP 风控",
             ["asn_type", "reputation.risk"],
+            action_type="change-node",
         )
     elif asn_is_hosting:
         isp = (asn_type.value.get("isp") or asn_type.value.get("org") or "")
@@ -502,6 +601,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "出口 IP 属于数据中心 / 机房 ASN",
             f"Anthropic 可能对 {isp or '机房 ASN'} 加强风控，建议换住宅 / ISP 节点",
             ["asn_type"],
+            action_type="change-node",
         )
 
     cf_trace = report.cf_trace
@@ -526,6 +626,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 f"Cloudflare 入口({cf_loc}) 与公网出口({pub_cc}) 归属不一致",
                 "通常是 CDN 就近接入；若介意指纹一致性可检查代理分流",
                 ["cf_trace", "public_network"],
+                action_type="investigate",
             )
 
     if cf_trace and cf_trace.status == "ok" and isinstance(cf_trace.value, dict):
@@ -545,6 +646,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 f"出口流量经 Cloudflare {'/'.join(labels)}，非住宅直连",
                 "Cloudflare 视角显示你的流量正通过 WARP / Zero Trust；出口 IP 属于 Cloudflare，不是真实家宽 ISP",
                 ["cf_trace"],
+                action_type="change-proxy",
             )
 
     fake_ip_hits = _collect_fake_ip_hits(report)
@@ -564,6 +666,9 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"检测到 fake-ip 网段地址（{', '.join(sample_ips)}）",
             "Clash / mihomo / Surge 等代理软件在 TUN 模式下常用 198.18/15 或 28.0.0.0/8 作为假 IP；说明流量被代理客户端接管",
             related_fields or ["dns_pollution"],
+            is_expected=True,
+            expected_reason="fake_ip_by_design",
+            action_type="ignore",
         )
 
     locale_obj = report.system_locale
@@ -588,6 +693,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
                 f"系统语言地区({locale_region}) 与公网出口({pub_cc}) 不一致",
                 "常见于出海代理或差旅场景；若追求住宅/原生 IP，建议选择与系统语言一致地区的节点",
                 ["system_locale", "public_network"],
+                action_type="investigate",
             )
 
     tun_mode_obj = report.tun_mode
@@ -605,6 +711,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             f"系统默认路由已被 TUN 接管{suffix}",
             "当前所有流量走 TUN 代理出口，公网 IP 属于代理提供方而非本地 ISP；若需住宅/原生 IP 请关闭 TUN",
             ["tun_mode", "default_route"],
+            action_type="investigate",
         )
 
     system_proxy = report.system_proxy
@@ -621,6 +728,7 @@ def analyze(report: DiagnosticReport) -> tuple[list[Finding], str]:
             "系统代理已开但进程环境变量未设置",
             "CC / Python 不会走系统代理，需手动 export HTTPS_PROXY",
             ["system_proxy"],
+            action_type="change-proxy",
             )
 
     findings.sort(key=lambda f: SEVERITY_ORDER.get(f.severity, 99))
@@ -737,6 +845,111 @@ def compute_purity(report: DiagnosticReport, findings: Iterable[Finding]) -> tup
     return "inconclusive", confidence
 
 
+def compute_dimension_status(
+    report: DiagnosticReport,
+    findings: Iterable[Finding],
+) -> dict[str, str]:
+    """Return {ipv4, ipv6, dns, tun, anthropic} → ok / warn / error / skip.
+
+    Designed so that an AI reading the dumped table can glance at five
+    dimensions instead of parsing the full report.
+    """
+    findings = list(findings)
+    status: dict[str, str] = {}
+
+    # --- ipv4 ---
+    pub = report.public_network
+    if pub is None or pub.status == "error":
+        status["ipv4"] = "error"
+    else:
+        proxied = _is_flow_proxied(report)
+        has_proxy_env = bool(
+            report.local
+            and report.local.get("proxy_envs")
+            and report.local["proxy_envs"].value
+        )
+        if proxied or has_proxy_env:
+            status["ipv4"] = "warn"
+        else:
+            status["ipv4"] = "ok"
+
+    # --- ipv6 ---
+    ipv6_res = report.local.get("ipv6") if report.local else None
+    if ipv6_res is None or not ipv6_res.value or ipv6_res.status == "error":
+        status["ipv6"] = "skip"
+    elif ipv6_res.status == "warning":
+        status["ipv6"] = "skip"
+    else:
+        kind = classify_ipv6(str(ipv6_res.value or ""))
+        if kind == "gua-native":
+            has_proxy_env = bool(
+                report.local
+                and report.local.get("proxy_envs")
+                and report.local["proxy_envs"].value
+            )
+            status["ipv6"] = "warn" if has_proxy_env else "ok"
+        elif kind in {"6to4", "teredo"}:
+            status["ipv6"] = "warn"
+        elif kind in {"link-local", "ula", "loopback"}:
+            status["ipv6"] = "skip"
+        else:
+            status["ipv6"] = "skip"
+
+    # --- dns ---
+    dns_servers = report.local.get("dns_servers") if report.local else None
+    pollution = report.dns_pollution
+    if dns_servers is None or dns_servers.status == "error":
+        status["dns"] = "error"
+    elif pollution and pollution.status == "error":
+        status["dns"] = "error"
+    elif pollution and pollution.details.get("reason") == "local_stub_mismatch":
+        status["dns"] = "warn"
+    else:
+        status["dns"] = "ok"
+
+    # --- tun ---
+    tun = report.tun_mode
+    if tun is None or tun.status == "error":
+        status["tun"] = "skip"
+    elif isinstance(tun.value, dict):
+        mode = (tun.value.get("mode") or "").strip().lower()
+        if mode == "intercepting":
+            status["tun"] = "error"
+        elif _collect_fake_ip_hits(report):
+            # soft interception: TUN not on default route but fake-ip leakage
+            status["tun"] = "warn"
+        elif mode == "idle":
+            status["tun"] = "warn"
+        elif mode == "none":
+            status["tun"] = "ok"
+        else:
+            status["tun"] = "skip"
+    else:
+        status["tun"] = "skip"
+
+    # --- anthropic ---
+    anth = report.anthropic
+    if anth is None:
+        status["anthropic"] = "skip"
+    elif anth.status == "error":
+        status["anthropic"] = "error"
+    elif anth.status == "warning":
+        status["anthropic"] = "warn"
+    else:
+        slow = False
+        if isinstance(anth.value, dict):
+            for endpoint in anth.value.get("endpoints") or []:
+                if not isinstance(endpoint, dict):
+                    continue
+                tls_ms = endpoint.get("tls_ms")
+                if isinstance(tls_ms, (int, float)) and tls_ms > 3000:
+                    slow = True
+                    break
+        status["anthropic"] = "warn" if slow else "ok"
+
+    return status
+
+
 def compute_summary(
     report: DiagnosticReport,
     findings: Iterable[Finding],
@@ -744,9 +957,9 @@ def compute_summary(
     purity_confidence: str | None = None,
 ) -> str:
     findings = list(findings)
-    critical = [f for f in findings if f.severity == "critical"]
-    errors = [f for f in findings if f.severity == "error"]
-    warnings_ = [f for f in findings if f.severity == "warning"]
+    critical = [f for f in findings if f.severity == "critical" and not f.is_expected]
+    errors = [f for f in findings if f.severity == "error" and not f.is_expected]
+    warnings_ = [f for f in findings if f.severity == "warning" and not f.is_expected]
 
     if report.anthropic and report.anthropic.status == "error":
         return "❌ Anthropic 核心端点不可达，CC 大概率无法使用"

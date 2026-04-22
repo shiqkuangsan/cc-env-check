@@ -87,6 +87,8 @@ def build_json_payload(report: DiagnosticReport) -> dict:
         payload["findings"] = [f.to_dict() for f in report.findings]
     if report.summary:
         payload["summary"] = report.summary
+    if report.dimension_status:
+        payload["dimension_status"] = report.dimension_status
     xv = cross_verify_urls(_public_ip_of(report))
     if xv:
         payload["cross_verify_urls"] = xv
@@ -128,6 +130,10 @@ def render_markdown(report: DiagnosticReport, lang: str = "zh") -> str:
     if report.summary:
         lines.append(f"**Summary**: {report.summary}")
         lines.append("")
+    dim_banner = _format_dimension_banner(report.dimension_status)
+    if dim_banner:
+        lines.append(dim_banner)
+        lines.append("")
 
     rows = _table_rows(report, lang)
     lines.append(f"| {labels['table_col_check']} | {labels['table_col_value']} |")
@@ -145,9 +151,26 @@ def render_markdown(report: DiagnosticReport, lang: str = "zh") -> str:
         lines.append(f"## {header_text}")
         lines.append("")
         severity_icon = {"critical": "❌", "error": "⚠️", "warning": "⚠️", "info": "ℹ️"}
+        expected_prefix = labels.get("expected_side_effect_prefix", "")
         for idx, finding in enumerate(report.findings[:10], start=1):
-            icon = severity_icon.get(finding.severity, "•")
-            lines.append(f"{idx}. {icon} **{finding.title}** — {finding.advice}")
+            if finding.is_expected:
+                icon = "ℹ️"
+                title = f"{expected_prefix}{finding.title}"
+            else:
+                icon = severity_icon.get(finding.severity, "•")
+                title = finding.title
+            lines.append(f"{idx}. {icon} **{title}** — {finding.advice}")
+        lines.append("")
+
+    ai_lines = _format_ai_summary(report, lang=lang)
+    if ai_lines:
+        lines.append("## 🤖 AI 可读摘要")
+        lines.append("")
+        for line in ai_lines[2:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            lines.append(f"- {stripped}")
         lines.append("")
 
     if report.warnings:
@@ -712,6 +735,84 @@ def _format_summary_banner(summary: str) -> str:
     return _paint("warning", summary)
 
 
+DIMENSION_LABEL_ZH = {
+    "ipv4": "IPv4",
+    "ipv6": "IPv6",
+    "dns": "DNS",
+    "tun": "TUN",
+    "anthropic": "Anthropic",
+}
+DIMENSION_ICON = {"ok": "✓", "warn": "⚠️", "error": "❌", "skip": "—"}
+DIMENSION_ORDER = ("ipv4", "ipv6", "dns", "tun", "anthropic")
+
+
+def _format_dimension_banner(dimension_status: dict[str, str]) -> str:
+    if not dimension_status:
+        return ""
+    parts: list[str] = []
+    for key in DIMENSION_ORDER:
+        if key not in dimension_status:
+            continue
+        status_val = dimension_status[key]
+        icon = DIMENSION_ICON.get(status_val, "?")
+        parts.append(f"{DIMENSION_LABEL_ZH.get(key, key)} {icon}")
+    if not parts:
+        return ""
+    return "📊 " + " · ".join(parts)
+
+
+def _format_ai_summary(report: DiagnosticReport, lang: str = "zh") -> list[str]:
+    """Three-line AI-readable summary block: dimensions / actions / key facts."""
+    if not report.dimension_status and not report.findings:
+        return []
+
+    from collections import Counter
+
+    lines = ["", f"  🤖 AI 可读摘要"]
+
+    if report.dimension_status:
+        dims = " ".join(
+            f"{k}={report.dimension_status[k]}"
+            for k in DIMENSION_ORDER
+            if k in report.dimension_status
+        )
+        lines.append(f"     维度: {dims}")
+
+    action_counter: Counter[str] = Counter()
+    for f in report.findings or []:
+        action_counter[f.action_type or "investigate"] += 1
+    if action_counter:
+        priority = ["change-node", "change-proxy", "enable-ipv6-proxy", "fix-dns", "retry", "seek-help", "investigate", "ignore"]
+        ordered = sorted(
+            action_counter.items(),
+            key=lambda kv: (priority.index(kv[0]) if kv[0] in priority else 99, kv[0]),
+        )
+        action_str = " · ".join(f"{name} ({count})" for name, count in ordered)
+        lines.append(f"     动作: {action_str}")
+
+    key_parts: list[str] = []
+    pub = report.public_network
+    if pub and isinstance(pub.value, dict):
+        ip = pub.value.get("ip") or ""
+        cc = (pub.value.get("country_code") or pub.value.get("country") or "").strip()
+        isp = (pub.value.get("isp") or pub.value.get("org") or "").strip()
+        if ip:
+            key_parts.append(f"出口={ip}")
+        if cc:
+            key_parts.append(cc)
+        if isp:
+            key_parts.append(f"ISP={isp}")
+    if report.purity_verdict:
+        verdict = report.purity_verdict
+        if report.purity_confidence:
+            verdict = f"{verdict} {report.purity_confidence}"
+        key_parts.append(f"purity={verdict}")
+    if key_parts:
+        lines.append("     关键: " + " / ".join(key_parts))
+
+    return lines
+
+
 def _format_findings(findings: list[Finding], limit: int = 3, lang: str = "zh") -> list[str]:
     if not findings:
         return []
@@ -719,10 +820,17 @@ def _format_findings(findings: list[Finding], limit: int = 3, lang: str = "zh") 
     lines = [f"  {C.BOLD}{labels['findings_header']}{C.RESET}"]
     severity_icon = {"critical": "❌", "error": "⚠️ ", "warning": "⚠️ ", "info": "ℹ️ "}
     severity_status = {"critical": "error", "error": "error", "warning": "warning", "info": "ok"}
+    expected_prefix = labels.get("expected_side_effect_prefix", "")
     for idx, f in enumerate(findings[:limit], start=1):
-        icon = severity_icon.get(f.severity, "·")
-        status_for_color = severity_status.get(f.severity, "warning")
-        lines.append(f"   {idx}. {_paint(status_for_color, f.title)} {icon}")
+        if f.is_expected:
+            icon = "ℹ️ "
+            status_for_color = "ok"
+            title = f"{expected_prefix}{f.title}"
+        else:
+            icon = severity_icon.get(f.severity, "·")
+            status_for_color = severity_status.get(f.severity, "warning")
+            title = f.title
+        lines.append(f"   {idx}. {_paint(status_for_color, title)} {icon}")
         lines.append(f"      → {f.advice}")
     return lines
 
@@ -744,6 +852,9 @@ def render_table(report: DiagnosticReport, verbose: bool = False, lang: str = "z
     banner = _format_summary_banner(report.summary)
     if banner:
         output.append(f"  {banner}")
+    dim_banner = _format_dimension_banner(report.dimension_status)
+    if dim_banner:
+        output.append(f"  {dim_banner}")
     output.append("")
     output.append(f"  ╔{'═' * (left_width + 2)}╤{'═' * (right_width + 2)}╗")
     prev_separator = False
@@ -764,6 +875,10 @@ def render_table(report: DiagnosticReport, verbose: bool = False, lang: str = "z
     if finding_lines:
         output.append("")
         output.extend(finding_lines)
+
+    ai_lines = _format_ai_summary(report, lang=lang)
+    if ai_lines:
+        output.extend(ai_lines)
 
     xv = cross_verify_urls(_public_ip_of(report))
     if xv:

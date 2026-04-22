@@ -29,14 +29,23 @@ class Finding:
     title: str
     advice: str
     related: list[str] = field(default_factory=list)
+    is_expected: bool = False
+    expected_reason: str = ""
+    action_type: str = "investigate"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "severity": self.severity,
             "title": self.title,
             "advice": self.advice,
             "related": self.related,
+            "action_type": self.action_type,
         }
+        if self.is_expected:
+            payload["is_expected"] = True
+            if self.expected_reason:
+                payload["expected_reason"] = self.expected_reason
+        return payload
 
 
 @dataclass
@@ -69,3 +78,4 @@ class DiagnosticReport:
     purity_confidence: str = ""
     findings: list[Finding] = field(default_factory=list)
     summary: str = ""
+    dimension_status: dict[str, str] = field(default_factory=dict)

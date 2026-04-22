@@ -241,6 +241,102 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(payload["purity_verdict"], "likely-isp-native")
         self.assertEqual(payload["purity_confidence"], "high")
 
+    def test_render_table_downgrades_expected_side_effect_to_info(self):
+        from checker.models import Finding
+
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "1.2.3.4"}, source="x"),
+            reputation={},
+            timezone=CheckResult(status="ok", value="match", source="x"),
+            summary="✅ 环境良好，未发现风险信号",
+            findings=[
+                Finding(
+                    severity="warning",
+                    title="代理出口 IP 与直连 IP 相同",
+                    advice="Clash TUN 兜底",
+                    is_expected=True,
+                    expected_reason="proxy_routed",
+                    action_type="ignore",
+                ),
+            ],
+        )
+        rendered = render_table(report, lang="zh")
+        self.assertIn("（预期副作用）", rendered)
+        self.assertIn("ℹ️", rendered)
+
+    def test_render_table_shows_dimension_status_banner(self):
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "1.2.3.4"}, source="x"),
+            reputation={},
+            timezone=CheckResult(status="ok", value="match", source="x"),
+            summary="✅",
+            dimension_status={
+                "ipv4": "warn",
+                "ipv6": "skip",
+                "dns": "warn",
+                "tun": "error",
+                "anthropic": "ok",
+            },
+        )
+        rendered = render_table(report, lang="zh")
+        self.assertIn("📊", rendered)
+        self.assertIn("IPv4 ⚠️", rendered)
+        self.assertIn("IPv6 —", rendered)
+        self.assertIn("TUN ❌", rendered)
+        self.assertIn("Anthropic ✓", rendered)
+
+    def test_render_table_shows_ai_summary_block(self):
+        from checker.models import Finding
+
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(
+                status="ok",
+                value={"ip": "211.22.154.61", "country_code": "TW", "isp": "Chunghwa"},
+                source="x",
+            ),
+            reputation={},
+            timezone=CheckResult(status="ok", value="match", source="x"),
+            summary="✅",
+            purity_verdict="likely-proxy",
+            purity_confidence="high",
+            dimension_status={"ipv4": "warn", "tun": "warn", "anthropic": "ok"},
+            findings=[
+                Finding(severity="warning", title="a", advice="b", action_type="ignore"),
+                Finding(severity="warning", title="c", advice="d", action_type="change-node"),
+            ],
+        )
+        rendered = render_table(report, lang="zh")
+        self.assertIn("🤖 AI 可读摘要", rendered)
+        self.assertIn("维度: ipv4=warn", rendered)
+        self.assertIn("动作:", rendered)
+        self.assertIn("change-node (1)", rendered)
+        self.assertIn("ignore (1)", rendered)
+        self.assertIn("211.22.154.61", rendered)
+        self.assertIn("purity=likely-proxy high", rendered)
+
+    def test_render_markdown_includes_ai_summary(self):
+        from checker.models import Finding
+
+        report = DiagnosticReport(
+            local={},
+            public_network=CheckResult(status="ok", value={"ip": "1.2.3.4"}, source="x"),
+            reputation={},
+            timezone=CheckResult(status="ok", value="match", source="x"),
+            summary="✅",
+            purity_verdict="likely-proxy",
+            purity_confidence="high",
+            dimension_status={"ipv4": "warn", "tun": "warn"},
+            findings=[
+                Finding(severity="warning", title="a", advice="b", action_type="change-node"),
+            ],
+        )
+        md = render_markdown(report, lang="zh")
+        self.assertIn("🤖 AI 可读摘要", md)
+        self.assertIn("📊", md)
+
 
 class CrossVerifyTests(unittest.TestCase):
     def test_urls_contain_ip(self):

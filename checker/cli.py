@@ -668,6 +668,7 @@ def build_report(
     report.summary = summary
     report.purity_verdict = purity_verdict
     report.purity_confidence = purity_confidence
+    report.dimension_status = analyzer.compute_dimension_status(report, findings)
     return report
 
 
