@@ -42,7 +42,7 @@ Mocked unit tests don't catch `CHECK_DEPENDENCIES` drift — if a required colle
 - `checker/collectors.py` — local signals (LAN, IPv6, DNS, proxy env, system proxy, DNS pollution, Anthropic endpoint probes, CLI timezone)
 - `checker/providers.py` — HTTP JSON fetchers (`URLJSONClient` supports `force_family` / `no_proxy`); dual-stack + proxy-effective fetchers
 - `checker/doh.py` — DoH client (Cloudflare 1.1.1.1 + Google 8.8.8.8 JSON API)
-- `checker/analyzer.py` — cross-signal rule engine → `Finding` list + `summary`
+- `checker/analyzer.py` — cross-signal rule engine → `Finding` list + `summary` + `dimension_status`; key helpers: `_is_flow_proxied` (TUN / fake-ip / WARP any-of), `compute_purity`, `compute_dimension_status`
 - `checker/renderers.py` — table + JSON output; decorates rows with interpretation tags
 - `checker/models.py` — `CheckResult` / `Finding` / `DiagnosticReport` dataclasses
 
@@ -66,4 +66,7 @@ Mocked unit tests don't catch `CHECK_DEPENDENCIES` drift — if a required colle
 - **Consent**: first-run notice is shown only when the selected check set actually hits third-party services; marker written to `~/.config/cc-env-check/consent` (respects `XDG_CONFIG_HOME`); bypass with `--yes`
 - **Progress**: stderr-only (stdout stays pristine for JSON mode); single-line overwrite on TTY
 - **UI language**: table labels, findings, and error messages are in Chinese (intentional, China-focused tool)
-- **Backward-compatible JSON**: new fields (`anthropic` / `dns_pollution` / `system_proxy` / `dual_stack` / `proxy_effective` / `findings` / `summary`) are additive; existing key semantics unchanged
+- **Finding classification**: findings carry `action_type` (`change-proxy` / `change-node` / `enable-ipv6-proxy` / `fix-dns` / `investigate` / `ignore` / ...) and `is_expected`; `proxy=direct`, DNS stub mismatch, and fake-ip range hits are auto-flagged `is_expected=True` when TUN is intercepting / fake-ip present / Cloudflare WARP|Gateway on, and rendered as `ℹ️ （预期副作用）` instead of counting as real warnings in `compute_summary`
+- **Dimension status**: `build_report` computes a five-key dict (`ipv4` / `ipv6` / `dns` / `tun` / `anthropic` → `ok` / `warn` / `error` / `skip`) every run; rendered as a one-line 📊 banner at the top of the table and repeated in a 🤖 "AI 可读摘要" block near the bottom for LLM consumption
+- **Per-endpoint Anthropic findings**: each unreachable endpoint becomes its own `error` finding and each `tls_ms > 3000` endpoint becomes its own `warning` finding, both with the hostname in the title, in addition to the aggregate summary finding
+- **Backward-compatible JSON**: new fields (`anthropic` / `dns_pollution` / `system_proxy` / `dual_stack` / `proxy_effective` / `findings` / `summary` / `dimension_status`) are additive; `Finding.action_type` / `is_expected` / `expected_reason` are additive on each finding; existing key semantics unchanged
