@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 python3 -m checker                          # table output (default)
-python3 -m checker --json                   # JSON output
+python3 -m checker --json                   # JSON output (hidden from --help; retained for scripted / pre-merge verification use)
 python3 -m checker --verbose                # show provider/collector failures
 python3 -m checker --check anthropic        # single check (see CHECK_ITEMS in cli.py)
 python3 -m checker --target foo.com,bar.com # append hosts to Anthropic endpoint probe

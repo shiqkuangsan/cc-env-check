@@ -685,7 +685,7 @@ def calculate_exit_code(report: DiagnosticReport) -> int:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Claude environment reliability checker")
-    parser.add_argument("--json", action="store_true", dest="as_json", help="output JSON instead of table")
+    parser.add_argument("--json", action="store_true", dest="as_json", help=argparse.SUPPRESS)
     parser.add_argument("--verbose", action="store_true", help="show provider and collector errors")
     parser.add_argument(
         "--check",
@@ -709,7 +709,7 @@ def parse_args(argv=None):
         "--output",
         choices=("table", "json", "markdown"),
         default=None,
-        help="output format; overrides --json when both set",
+        help="output format: table (default) or markdown",
     )
     parser.add_argument(
         "--watch",

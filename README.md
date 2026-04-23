@@ -34,7 +34,6 @@
 
 ```bash
 python3 -m checker                          # 表格输出
-python3 -m checker --json                   # JSON 输出
 python3 -m checker --verbose                # 显示 provider / collector 的失败细节
 python3 -m checker --yes                    # 跳过首次运行的同意提示
 ```
@@ -50,15 +49,14 @@ cc-env-check
 
 | Flag | 说明 |
 |------|------|
-| `--json` | 输出 JSON 而非表格 |
 | `--verbose` | 显示各检查的失败详情（默认只打印汇总） |
 | `--check <name>` | 只跑指定检查项；默认 `all` |
 | `--target host1,host2` | 在 Anthropic 端点探测列表之外追加自定义主机 |
 | `--timeout N` | 单次 HTTP / socket 请求超时秒数，默认 6 |
 | `--probe-samples N` | Anthropic 端点探测重复 N 次，N>1 时上报 min/median/max 延迟 |
 | `--yes` | 跳过首次运行的第三方服务同意提示 |
-| `--output table\|json\|markdown` | 输出格式；优先于 `--json` |
-| `--watch SECONDS` | 每 N 秒刷新 table 输出（仅 table，JSON/markdown 会被拒绝）；Ctrl+C 退出 |
+| `--output table\|markdown` | 输出格式，默认 table |
+| `--watch SECONDS` | 每 N 秒刷新 table 输出（仅 table）；Ctrl+C 退出 |
 | `--compare a.json b.json` | 比较两份 JSON 报告并退出 |
 | `--history` | 将本次运行摘要追加到本地历史日志 |
 | `--history-show N` | 打印最近 N 条历史记录并退出 |
@@ -74,39 +72,7 @@ cc-env-check
 
 ## 输出说明
 
-### 表格模式（默认）
-
-每行形如 `标签 | 值 | 解读`，末尾附 Findings 列表 + Summary 汇总。`NO_COLOR=1` 或非 TTY 下自动关闭颜色。
-
-### JSON 模式
-
-结构化输出，主要字段：
-
-- `local`: 本机侧检查（LAN / IPv6 / DNS / 代理环境变量）
-- `system_proxy`: 系统代理
-- `tun_mode`: TUN 状态
-- `dns_pollution`: DNS 污染检测结果
-- `public_network`: 公网出口信息
-- `anthropic`: Anthropic 端点探测逐跳耗时
-- `dual_stack`: v4 / v6 出口对比
-- `proxy_effective`: 代理是否真实生效
-- `reputation`: 风险评分与滥用记录
-- `cf_trace`: Cloudflare cdn-cgi/trace 返回的 loc / colo / warp / gateway
-- `asn_type`: 出口 IP 的 ASN 分类（hosting / isp / residential / business）
-- `spamhaus_drop`: 是否命中 Spamhaus DROP 高危网段
-- `special_range`: 当前出口是否属于特殊用途地址（CGNAT / benchmarking / documentation / broadcast 等）
-- `network_info`: 当前 IP 对应的前缀与 origin ASN
-- `rir`: 当前 IP / 前缀的 RIR 归属
-- `routing_status`: 前缀是否宣告、RIS 可见度、首次 / 最近看到时间
-- `rpki`: 当前 prefix + origin ASN 的 RPKI 验证状态
-- `purity_verdict`: `blocked | high-risk | likely-datacenter | likely-isp-native | inconclusive`
-- `purity_confidence`: `high | medium | low`
-- `timezone`: 时区一致性
-- `findings`: 按严重度排序的问题列表
-- `summary`: 总结（ok / warning / error / critical 计数）
-- `metadata`: 平台、Python 版本、生成时间
-
-所有新增字段都是 additive，老字段语义不变。
+表格形如 `标签 | 值 | 解读`，末尾附 Findings 列表、Summary 汇总，以及顶部与底部的 📊 维度状态 / 🤖 AI 可读摘要块（方便直接喂 AI 分析）。`NO_COLOR=1` 或非 TTY 下自动关闭颜色。
 
 ## Exit Code
 
